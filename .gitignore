@@ -22,3 +22,4 @@ tests/.tmp/
 # 内部维护文档（含线上部署信息，仅本地保留，不入库）
 AGENTS.md
 docs/
+*.txt
