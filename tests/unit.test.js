@@ -568,29 +568,31 @@ async function main() {
     assert.match(res.message, /session\/new/);
   });
 
-  await test('dashboard: 新建/编辑失败留在原表单报错，不替换或关闭表单弹窗', () => {
+  await test('dashboard: 表单失败原地报错、弹窗多通道关闭与键盘可达、禁用原生 confirm', () => {
     const html = fs.readFileSync(path.join(__dirname, '..', 'lib', 'dashboard.html'), 'utf8');
-    for (const [fnName, endMarker, apiMark, okLabel] of [
-      ['function showNewKeyModal()', 'function showEditKeyModal', "api('/keys'", 'btn.textContent = \'创建\''],
-      ['function showEditKeyModal(k)', 'function applyCallFilter', "api('/keys/'+k.id", 'btn.textContent = \'保存\''],
-    ]) {
-      const start = html.indexOf(fnName);
-      const end = html.indexOf(endMarker);
-      assert.ok(start > 0 && end > start, fnName + ' 应存在');
-      const fn = html.slice(start, end);
-      assert.ok(fn.includes('id="formErr"'), '弹窗内要有错误提示容器');
-      const callIdx = fn.indexOf(apiMark);
-      assert.ok(callIdx > 0);
-      const tail = fn.slice(callIdx);
-      assert.ok(tail.includes('showFormError(e.message'), '失败要调用 showFormError 显示原因');
-      assert.ok(tail.includes('btn.disabled = false'), '失败后恢复提交按钮');
-      assert.ok(tail.includes(okLabel), '失败后恢复按钮文案');
-      const catchPart = tail.slice(tail.indexOf('.catch('));
-      assert.ok(!catchPart.includes('openModal(') && !catchPart.includes('closeModal('), '失败分支不得替换或关闭弹窗');
-    }
+    // 错误容器与失败处理逻辑
+    assert.ok(html.includes('id="formErr"'), '表单弹窗要有错误提示容器');
+    const bStart = html.indexOf('function bindKeyForm');
+    const bEnd = html.indexOf('function keyFormBody');
+    assert.ok(bStart > 0 && bEnd > bStart);
+    const bf = html.slice(bStart, bEnd);
+    assert.ok(bf.includes('if(btn.disabled) return'), '提交按钮必须有防连点守卫');
+    assert.ok(bf.includes('showFormError(e.message'), '失败要调用 showFormError 显示原因');
+    assert.ok(bf.includes('btn.disabled = false'), '失败后恢复提交按钮');
+    assert.ok(bf.includes('btn.textContent = okLabel'), '失败后恢复按钮文案');
+    const catchPart = bf.slice(bf.indexOf('.catch('));
+    assert.ok(!catchPart.includes('openModal(') && !catchPart.includes('closeModal('), '失败分支不得替换或关闭弹窗');
+
+    // 新弹窗结构：固定顶栏 + 右上角 × + 独立滚动正文 + 底部操作栏；支持 Esc 与遮罩关闭
+    assert.ok(html.includes('class="modal-head"') && html.includes('class="modal-body"') && html.includes('class="modal-foot"'));
+    assert.ok(html.includes('id="modalX"'), '所有弹窗顶栏必须有右上角关闭按钮');
+    assert.ok(html.includes("key === 'Escape'"), '支持 Esc 关闭弹窗');
+    assert.ok(html.includes("$('modalMask').onclick"), '支持点击遮罩关闭');
+    assert.ok(html.includes('class="modal-close-btn"'), '右上角关闭按钮样式存在');
+
     assert.ok(!/用户视角|提供商视角/.test(html), '不应再出现用户视角/提供商视角文案');
     assert.ok(!/[^a-zA-Z]confirm\(/.test(html), '不使用原生 confirm，统一自定义确认弹窗');
-    assert.ok(html.includes('if(token && !modalOpen) refresh();'), '弹窗打开时不自动刷新');
+    assert.ok(/if\(token && !modalOpen\)/.test(html), '弹窗打开时不自动刷新');
     const selM = html.match(/<select id="setMaxResident"[\s\S]*?<\/select>/);
     assert.ok(selM, 'setMaxResident 应为下拉选择');
     for (let i = 0; i <= 10; i++) assert.ok(selM[0].includes('value="' + i + '"'), '缺少选项 ' + i);
@@ -642,6 +644,24 @@ async function main() {
     assert.equal(pool.setMaxResident(99), null);
     assert.equal(pool.setMaxResident(null), null);
     assert.equal(pool.maxResident, 1);
+  });
+
+  await test('keystore: listCalls 支持模型模糊匹配、成功/失败/中断状态过滤', () => {
+    const ks = new KeyStore({ flushDelayMs: 0 });
+    // 真实 this.calls 是 addCall 用 unshift 写入的最新在前顺序
+    ks.calls = [
+      { callId: '4', model: 'Auto', ok: true, status: 200 },
+      { callId: '3', model: 'Kimi K3.1 Pro', ok: false, status: 0 },
+      { callId: '2', model: 'DeepSeek V4.1 Flash', ok: false, status: 502 },
+      { callId: '1', model: 'Kimi K3.2 Flash', ok: true, status: 200 },
+    ];
+    assert.deepEqual(ks.listCalls({ model: 'kimi' }).items.map((c) => c.callId), ['3', '1']);
+    assert.deepEqual(ks.listCalls({ model: 'k3.2' }).items.map((c) => c.callId), ['1']);
+    assert.deepEqual(ks.listCalls({ model: 'FLASH' }).items.map((c) => c.callId).sort(), ['1', '2']);
+    assert.deepEqual(ks.listCalls({ status: 'ok' }).items.map((c) => c.callId), ['4', '1']);
+    assert.deepEqual(ks.listCalls({ status: 'fail' }).items.map((c) => c.callId), ['3', '2']);
+    assert.deepEqual(ks.listCalls({ status: '0' }).items.map((c) => c.callId), ['3']);
+    assert.equal(ks.listCalls({ status: '502' }).total, 1);
   });
 
   await test('keystore: update enabled 容忍字符串布尔，不会把 "true" 当停用', () => {

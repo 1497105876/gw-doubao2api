@@ -55,6 +55,7 @@ function createNode(tag) {
     children: [],
     parent: null,
     disabled: false,
+    checked: false,
     onclick: null,
     oninput: null,
     onchange: null,
@@ -71,7 +72,14 @@ function createNode(tag) {
       if (i >= 0) arr.splice(i, 1);
     },
     focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; },
+    blur() { if (this.ownerDocument && this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null; },
     select() { if (this.ownerDocument) this.ownerDocument.activeElement = this; },
+    click() {
+      if (this.disabled) return;
+      const evt = makeDomEvent('click', this, {});
+      if (typeof this.onclick === 'function') this.onclick.call(this, evt);
+    },
+    dispatchEvent(raw) { return dispatchDomEvent(this, raw); },
     appendChild(child) { child.parent = this; this.children.push(child); return child; },
     removeChild(child) {
       const i = this.children.indexOf(child);
@@ -173,6 +181,9 @@ function parseFragment(html, doc) {
       const val = a[3] !== undefined ? a[3] : (a[4] !== undefined ? a[4] : (a[5] !== undefined ? a[5] : ''));
       el.attrs[a[1]] = val;
     }
+    // 对齐真实浏览器：HTML 布尔属性自动映射到 DOM 属性
+    if ('disabled' in el.attrs) el.disabled = true;
+    if ('checked' in el.attrs) el.checked = true;
     if (el.attrs.style) {
       String(el.attrs.style).split(';').forEach((part) => {
         const idx = part.indexOf(':');
@@ -243,12 +254,42 @@ function queryAll(root, selector) {
   return results;
 }
 
+function makeDomEvent(type, target, props) {
+  return Object.assign({
+    type,
+    target: target || null,
+    currentTarget: null,
+    defaultPrevented: false,
+    propagationStopped: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() { this.propagationStopped = true; },
+  }, props || {});
+}
+
+function dispatchDomEvent(node, raw) {
+  const evt = raw && typeof raw.preventDefault === 'function' ? raw : makeDomEvent((raw && raw.type) || 'click', node, raw);
+  if (!evt.target) evt.target = node;
+  let cur = node;
+  while (cur) {
+    evt.currentTarget = cur;
+    const inline = cur['on' + evt.type];
+    if (typeof inline === 'function') inline.call(cur, evt);
+    const fns = (cur._listeners && cur._listeners[evt.type]) ? cur._listeners[evt.type].slice() : [];
+    for (const fn of fns) fn.call(cur, evt);
+    if (evt.propagationStopped) break;
+    cur = (cur === node.ownerDocument) ? null : (cur.parent || node.ownerDocument);
+  }
+  return !evt.defaultPrevented;
+}
+
 function makeDocument(html) {
   const doc = {
     activeElement: null,
+    hidden: false,
+    _listeners: {},
     documentElement: createNode('html'),
     body: createNode('body'),
-    createElement: (tag) => createNode(tag.toLowerCase()),
+    createElement: (tag) => { const n = createNode(tag.toLowerCase()); n.ownerDocument = doc; return n; },
     getElementById(id) {
       let hit = null;
       walk(doc.documentElement, (el) => { if (!hit && el.attrs && el.attrs.id === id) hit = el; });
@@ -257,8 +298,15 @@ function makeDocument(html) {
     querySelectorAll: (sel) => queryAll(doc.documentElement, sel),
     querySelector: (sel) => queryAll(doc.documentElement, sel)[0] || null,
     execCommand: () => true,
-    addEventListener() {},
+    addEventListener(type, fn) { (this._listeners[type] || (this._listeners[type] = [])).push(fn); },
+    removeEventListener(type, fn) {
+      const arr = this._listeners[type] || [];
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    dispatchEvent(raw) { return dispatchDomEvent(this, raw); },
   };
+  doc.ownerDocument = doc;
   doc.documentElement.ownerDocument = doc;
   doc.body.ownerDocument = doc;
   doc.documentElement.appendChild(doc.body);
@@ -658,6 +706,267 @@ async function main() {
       await env.sleep(400);
       const pub2 = await (await fetch(env.base + '/v1/models', { headers: { authorization: 'Bearer ' + KEY } })).json();
       assert.ok(pub2.data.map((m) => m.id).includes('豆包 2.2 Turbo'));
+    } finally {
+      await env.stop();
+    }
+  });
+
+  async function seedCalls(env, key, prompts) {
+    for (const p of prompts) {
+      const r = await fetch(env.base + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'doubao-cli', messages: [{ role: 'user', content: p }] }),
+      });
+      assert.equal(r.status, 200);
+      await r.json();
+    }
+  }
+
+  await test('调用详情：右上角 × / Esc / 点遮罩 / 底部按钮四种关闭全通，点弹窗内部不误关，默认显示回复标签', async () => {
+    const KEY = 'dom-detail-key-123456';
+    const env = await startEnv({ maxResidentSessions: 0, apiKeys: [KEY] });
+    try {
+      await seedCalls(env, KEY, ['问题甲aaa', '问题乙bbb']);
+      await env.login();
+      await env.clickNav('calls');
+      await env.sleep(200);
+
+      const openFirstRow = async () => {
+        const rows = env.document.querySelectorAll('[data-call]');
+        assert.ok(rows.length >= 2);
+        rows[0].onclick();
+        await env.sleep(200);
+        assert.ok(env.$('modalX') && env.$('modalX').classList.contains('modal-close-btn'), '右上角固定 × 存在');
+        assert.ok(env.$('closeDetail') && env.$('modalFoot'), '底部固定关闭栏存在');
+        assert.equal(env.document.body.style.overflow, 'hidden', '弹窗打开时锁定背景滚动');
+        assert.equal(env.$('dtResponse').classList.contains('on'), true, '默认停在回复正文标签');
+        assert.ok(env.$('detailPre').textContent.includes('回显：'), '默认展示回复正文内容');
+      };
+
+      // 1. 标签切换与内容复制
+      await openFirstRow();
+      assert.ok(env.$('detailPre').textContent.includes('问题乙bbb'));
+      env.$('dtPrompt').onclick();
+      assert.ok(env.$('dtPrompt').classList.contains('on'));
+      assert.ok(env.$('detailPre').textContent.includes('问题乙bbb'), '提示词标签包含输入内容');
+      env.$('dtResponse').onclick();
+      assert.equal(env.$('dtResponse').classList.contains('on'), true);
+
+      // 方式 1：右上角 ×
+      env.$('modalX').onclick();
+      assert.equal(env.$('modalHost').children.length, 0);
+      assert.equal(env.document.body.style.overflow, '', '关闭后恢复背景滚动');
+
+      // 方式 2：焦点在弹窗内部元素上按 Esc（冒泡到 document）
+      await openFirstRow();
+      env.$('detailPre').dispatchEvent({ type: 'keydown', key: 'Escape' });
+      assert.equal(env.$('modalHost').children.length, 0, '焦点在内部时按 Esc 也能关');
+
+      // 方式 3：点遮罩——点内部不关闭，点真遮罩才关闭
+      await openFirstRow();
+      env.$('modalMask').onclick({ target: env.$('modalBox') });
+      assert.ok(env.$('modalBox'), '点在弹窗内部不能关闭弹窗');
+      env.$('modalMask').onclick({ target: env.$('modalMask') });
+      assert.equal(env.$('modalHost').children.length, 0, '点在遮罩空白处立即关闭');
+
+      // 方式 4：底部关闭按钮
+      await openFirstRow();
+      env.$('closeDetail').onclick();
+      assert.equal(env.$('modalHost').children.length, 0);
+
+      // 总览页的最近调用也可点击打开同一个详情
+      await env.clickNav('overview');
+      await env.sleep(150);
+      const ovRows = env.document.querySelectorAll('[data-ov-call]');
+      assert.ok(ovRows.length >= 2, '总览最近调用行可点');
+      ovRows[0].onclick();
+      await env.sleep(200);
+      assert.ok(env.$('dtResponse'), '总览打开的也是新版详情弹窗');
+      env.$('modalX').onclick();
+      assert.equal(env.$('modalHost').children.length, 0);
+    } finally {
+      await env.stop();
+    }
+  });
+
+  await test('调用详情：上一条/下一条与方向键连续翻看、到底禁用；关闭/换弹窗后旧异步响应不串写', async () => {
+    const KEY = 'dom-nav-key-123456';
+    const env = await startEnv({ maxResidentSessions: 0, apiKeys: [KEY] });
+    try {
+      await seedCalls(env, KEY, ['甲111', '乙222', '丙333']);
+      await env.login();
+      await env.clickNav('calls');
+      await env.sleep(200);
+
+      // 列表最新在前：第 1 行是「丙333」，下一条是「乙222」，再下一条是「甲111」
+      env.document.querySelectorAll('[data-call]')[0].onclick();
+      await env.sleep(200);
+      assert.ok(env.$('detailPre').textContent.includes('丙333'));
+      assert.equal(env.$('prevDetail').disabled, true, '第一条时「上一条」禁用');
+      assert.equal(env.$('nextDetail').disabled, false);
+
+      env.$('nextDetail').onclick();
+      await env.sleep(200);
+      assert.ok(env.$('detailPre').textContent.includes('乙222'), '不关闭弹窗直接看下一条');
+      assert.ok(env.$('detailPos').textContent.includes('本页第 2 / 3 条'));
+
+      env.document.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+      await env.sleep(200);
+      assert.ok(env.$('detailPre').textContent.includes('甲111'), '方向键右键也能切下一条');
+      assert.equal(env.$('nextDetail').disabled, true, '到最后一条时「下一条」禁用');
+
+      env.document.dispatchEvent({ type: 'keydown', key: 'ArrowLeft' });
+      await env.sleep(200);
+      assert.ok(env.$('detailPre').textContent.includes('乙222'), '方向键左键切回上一条');
+
+      // 快速切到下一条再立刻关掉弹窗，旧请求回来不能把弹窗复活
+      env.$('closeDetail').onclick();
+      assert.equal(env.$('modalHost').children.length, 0);
+      await env.sleep(250);
+      assert.equal(env.$('modalHost').children.length, 0, '已关闭的详情弹窗不能被迟到的响应重新打开或写入');
+    } finally {
+      await env.stop();
+    }
+  });
+
+  await test('Key 表单：连点只建一个 Key；未保存按 Esc 二次确认防误丢、× 一下即关；无进程释放按钮禁用', async () => {
+    const env = await startEnv({ maxResidentSessions: 2 });
+    try {
+      const tok = await env.adminToken();
+      const c1 = await env.apiDirect('POST', '/admin/api/keys', { name: '空闲Key', sessionPolicy: { mode: 'idle' } }, tok);
+      await env.login();
+      await env.clickNav('keys');
+
+      const relBtn = env.document.querySelectorAll('[data-act]').find((b) => b.dataset.act === 'release' && b.dataset.id === c1.json.record.id);
+      assert.ok(relBtn && relBtn.disabled === true, '没有常驻进程的 Key「释放」按钮应禁用');
+
+      // 未修改表单按一次 Esc 直接关
+      env.$('newKeyBtn').onclick();
+      env.document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+      assert.equal(env.$('modalHost').children.length, 0);
+
+      // 改过内容：第一次 Esc 提醒不关、内容保留；第二次 Esc 放弃并关闭
+      env.$('newKeyBtn').onclick();
+      env.$('fName').value = '写到一半的名字';
+      env.$('fName').oninput();
+      env.document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+      assert.ok(env.$('fName'), '脏表单第一次 Esc 不应直接丢弃内容');
+      assert.equal(env.$('fName').value, '写到一半的名字');
+      env.document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+      assert.equal(env.$('modalHost').children.length, 0, '第二次 Esc 确认放弃并关闭');
+
+      // 右上角 × 始终一下即关，不弹二次确认
+      env.$('newKeyBtn').onclick();
+      env.$('fName').value = '不想写了';
+      env.$('fName').oninput();
+      env.$('modalX').onclick();
+      assert.equal(env.$('modalHost').children.length, 0, '点 × 立即关闭，无需二次确认');
+
+      // 连点提交只创建一个 Key
+      const beforeKeys = (await env.apiDirect('GET', '/admin/api/keys', undefined, tok)).json.keys.length;
+      env.$('newKeyBtn').onclick();
+      env.$('fName').value = '防连点Key';
+      env.$('fMode').value = 'idle';
+      env.$('fMode').onchange();
+      const p1 = env.$('okM').onclick();
+      const p2 = env.$('okM').onclick();
+      await Promise.all([p1, p2]);
+      await env.sleep(200);
+      const keysAfter = (await env.apiDirect('GET', '/admin/api/keys', undefined, tok)).json.keys;
+      assert.equal(keysAfter.length, beforeKeys + 1, '连点两次只能创建出一个 Key');
+      assert.ok(env.$('secretText'), '成功后弹出一次性密钥弹窗');
+
+      // 未复制时点遮罩不丢密钥，点「复制密钥」后复制标记为已复制
+      env.$('modalMask').onclick({ target: env.$('modalMask') });
+      assert.ok(env.$('secretText'), '未复制时误点空白不能关掉一次性密钥');
+      env.$('copySecret').onclick();
+      await env.sleep(50);
+      assert.ok(env.$('copyMsg').textContent.includes('已复制'));
+      env.$('closeSecret').onclick();
+      assert.equal(env.$('modalHost').children.length, 0);
+    } finally {
+      await env.stop();
+    }
+  });
+
+  await test('模型页：搜索输入框不重建不失焦、全选只作用搜索结果、刷新列表不丢未保存勾选', async () => {
+    const env = await startEnv({ maxResidentSessions: 0 });
+    try {
+      await env.login();
+      env.clickNav('models');
+      await env.sleep(600);
+
+      // 先把 Auto 勾上（在搜索范围之外）
+      let autoBox = env.document.querySelectorAll('[data-mcheck]').find((b) => b.getAttribute('data-mname') === 'Auto');
+      autoBox.checked = true;
+      autoBox.onchange.call(autoBox);
+
+      const searchEl = env.$('modelsSearch');
+      searchEl.focus();
+      searchEl.value = 'kimi';
+      searchEl.oninput.call(searchEl);
+      assert.equal(env.document.activeElement, env.$('modelsSearch'), '搜索框聚焦输入时不被重建失焦');
+      assert.equal(env.document.activeElement, searchEl, '搜索框保持原 DOM 节点');
+      assert.ok(env.$('tabModels').textContent.includes('Kimi K3.2 Flash'));
+      assert.ok(!env.$('tabModels').textContent.includes('Kimi K3.1 Pro'), '只显示匹配 kimi 的模型');
+      assert.ok(!env.document.querySelectorAll('[data-mcheck]').some((b) => b.getAttribute('data-mname') === 'Auto'));
+
+      // 全选只全选当前搜索结果（kimi），不动搜索外的 Auto
+      env.$('modelsSelectAll').onclick();
+      // 清空搜索后检查草稿中 Auto 仍在，kimi 也已勾选
+      searchEl.value = '';
+      searchEl.oninput.call(searchEl);
+      const kimiBox = env.document.querySelectorAll('[data-mcheck]').find((b) => b.getAttribute('data-mname') === 'Kimi K3.2 Flash');
+      autoBox = env.document.querySelectorAll('[data-mcheck]').find((b) => b.getAttribute('data-mname') === 'Auto');
+      assert.equal(kimiBox.checked, true);
+      assert.equal(autoBox.checked, true, '全选搜索结果不影响搜索外已勾的 Auto');
+
+      // 刷新模型列表不应吞掉未保存的勾选
+      await env.$('refreshModels').onclick();
+      await env.sleep(300);
+      assert.ok(env.$('saveModels').textContent.includes('未保存'), '刷新后草稿仍是未保存状态');
+      assert.ok(env.$('modelsMsgBox').textContent.includes('保留'));
+      autoBox = env.document.querySelectorAll('[data-mcheck]').find((b) => b.getAttribute('data-mname') === 'Auto');
+      assert.equal(autoBox.checked, true, '刷新后 Auto 勾选仍在');
+    } finally {
+      await env.stop();
+    }
+  });
+
+  await test('全局：标签页在后台时暂停自动刷新、可关自动刷新、密码显示开关可用', async () => {
+    const env = await startEnv({ maxResidentSessions: 0 });
+    try {
+      await env.login();
+      await env.sleep(150);
+
+      // 浏览器标签页切到后台：不发自动刷新请求
+      env.document.hidden = true;
+      let before = env.fetchCalls.length;
+      for (const fn of env.intervalFns) fn();
+      await env.sleep(120);
+      assert.equal(env.fetchCalls.length, before, '后台标签页不发起自动刷新请求');
+
+      // 回到前台恢复
+      env.document.hidden = false;
+      for (const fn of env.intervalFns) fn();
+      await env.sleep(120);
+      assert.ok(env.fetchCalls.length > before, '前台正常自动刷新');
+
+      // 用户手动关掉自动刷新开关
+      env.$('autoRefreshChk').checked = false;
+      before = env.fetchCalls.length;
+      for (const fn of env.intervalFns) fn();
+      await env.sleep(120);
+      assert.equal(env.fetchCalls.length, before, '关闭自动刷新开关后不再自动请求');
+
+      // 密码可见性切换
+      assert.equal(env.$('pwd').getAttribute('type'), 'password');
+      env.$('pwdToggle').onclick();
+      assert.equal(env.$('pwd').getAttribute('type'), 'text');
+      assert.equal(env.$('pwdToggle').textContent, '隐藏');
+      env.$('pwdToggle').onclick();
+      assert.equal(env.$('pwd').getAttribute('type'), 'password');
     } finally {
       await env.stop();
     }
