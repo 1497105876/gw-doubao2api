@@ -1,0 +1,659 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { normalizeConfig, applyEnv, loadConfig, DEFAULTS, merge } = require('../lib/config');
+const { isAuthorized, extractToken } = require('../lib/auth');
+const { Limiter } = require('../lib/limits');
+const { estimateTokens, estimateUsage } = require('../lib/usage');
+const { buildPrompt, normalizeTools, contentToText } = require('../lib/prompt');
+const { parseAssistantOutput, ToolCallStreamFilter } = require('../lib/toolcalls');
+const { runDoubao, buildArgs, resolveSpawnSpec } = require('../lib/cli');
+const { AcpPool, AcpSession } = require('../lib/acp');
+const { KeyStore } = require('../lib/keystore');
+const { clip } = require('../lib/store');
+const { Metrics } = require('../lib/metrics');
+
+const FAKE_BIN = path.join(__dirname, 'fake-doubao.js');
+const WORKDIR = path.join(__dirname, '.tmp', 'workdir');
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log('  ok   ' + name);
+  } catch (e) {
+    failed += 1;
+    console.log(' FAIL  ' + name);
+    console.log('       ' + String((e && e.stack) || e).split('\n').slice(0, 4).join('\n       '));
+  }
+}
+
+function baseConfig(cliOverrides = {}) {
+  return normalizeConfig({
+    apiKeys: ['test-key-1234567890'],
+    logLevel: 'silent',
+    cli: { bin: FAKE_BIN, workdir: WORKDIR, timeoutMs: 5000, ...cliOverrides },
+  });
+}
+
+async function main() {
+  // ------------------------------------------------------------------ config
+
+  await test('config: apiKeys 允许为空（Key 改由 KeyStore 管理）', () => {
+    const cfg = normalizeConfig({});
+    assert.deepEqual(cfg.apiKeys, []);
+    assert.equal(cfg.maxResidentSessions, 1);
+    assert.equal(cfg.ignoreHistoryPrompt, true);
+  });
+
+  await test('config: 默认值与默认模型', () => {
+    const cfg = normalizeConfig({ apiKeys: ['test-key-1234567890'] });
+    assert.equal(cfg.host, '127.0.0.1');
+    assert.equal(cfg.port, 8790);
+    assert.equal(cfg.cli.bin, 'doubao');
+    assert.equal(cfg.cli.permissionMode, 'ask_always');
+    assert.equal(cfg.cli.workdir, path.resolve(__dirname, '..', 'data', 'workdir'));
+    assert.deepEqual(cfg.models.map((m) => m.id), ['doubao-cli']);
+  });
+
+  await test('config: 非法值被拒绝', () => {
+    const base = { apiKeys: ['test-key-1234567890'] };
+    assert.throws(() => normalizeConfig({ ...base, port: 70000 }), /port/);
+    assert.throws(() => normalizeConfig({ ...base, cli: { effort: 'turbo' } }), /effort/);
+    assert.throws(() => normalizeConfig({ ...base, cli: { permissionMode: 'yolo' } }), /permissionMode/);
+    assert.throws(() => normalizeConfig({ ...base, apiKeys: ['short'] }), /apiKeys/);
+    assert.throws(() => normalizeConfig({
+      ...base,
+      models: [{ id: 'a' }, { id: 'a' }],
+    }), /重复/);
+    assert.throws(() => normalizeConfig({ ...base, logLevel: 'loud' }), /logLevel/);
+  });
+
+  await test('config: 环境变量覆盖', () => {
+    const cfg = normalizeConfig({ apiKeys: ['test-key-1234567890'] });
+    const withEnv = applyEnv(merge(DEFAULTS, cfg), {
+      DOUBAO_API_PORT: '9000',
+      DOUBAO_API_KEYS: 'key-aaaaaa,key-bbbbbb',
+      DOUBAO_CLI_EFFORT: 'high',
+      DOUBAO_CLI_MAX_CONCURRENT: '4',
+    });
+    const out = normalizeConfig(withEnv);
+    assert.equal(out.port, 9000);
+    assert.deepEqual(out.apiKeys, ['key-aaaaaa', 'key-bbbbbb']);
+    assert.equal(out.cli.effort, 'high');
+    assert.equal(out.cli.maxConcurrent, 4);
+  });
+
+  await test('config: loadConfig 读文件 + 环境变量优先', () => {
+    const tmp = path.join(__dirname, '.tmp');
+    fs.mkdirSync(tmp, { recursive: true });
+    const cfgPath = path.join(tmp, 'config.test.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      port: 8899,
+      apiKeys: ['file-key-123456'],
+      cli: { effort: 'low' },
+    }), 'utf8');
+    const cfg = loadConfig({ configPath: cfgPath, env: { DOUBAO_API_PORT: '8900' } });
+    assert.equal(cfg.port, 8900);
+    assert.deepEqual(cfg.apiKeys, ['file-key-123456']);
+    assert.equal(cfg.cli.effort, 'low');
+    assert.throws(() => loadConfig({ configPath: path.join(tmp, 'nope.json'), env: {} }), /找不到配置文件/);
+    fs.unlinkSync(cfgPath);
+  });
+
+  // ------------------------------------------------------------------ prompt
+
+  await test('prompt: 基础 system + user 与无工具说明', () => {
+    const b = buildPrompt({
+      messages: [
+        { role: 'system', content: '你是助手' },
+        { role: 'user', content: '你好' },
+      ],
+    });
+    assert.ok(b.prompt.includes('你是助手'));
+    assert.ok(b.prompt.includes('<user>\n你好\n</user>'));
+    assert.ok(b.prompt.includes('没有提供外部工具'));
+    assert.equal(b.toolNames.length, 0);
+  });
+
+  await test('prompt: tools 归一化并写入提示词', () => {
+    const tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'create_file',
+          description: '创建文件',
+          parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+        },
+      },
+      { name: 'flat_tool', description: '扁平写法', parameters: { type: 'object', properties: {} } },
+      { type: 'function', function: { description: '缺名字，应忽略' } },
+    ];
+    assert.equal(normalizeTools(tools).length, 2);
+    const b = buildPrompt({ messages: [{ role: 'user', content: 'hi' }], tools });
+    assert.deepEqual(b.toolNames, ['create_file', 'flat_tool']);
+    assert.ok(b.prompt.includes('"name":"create_file"'));
+    assert.ok(!b.prompt.includes('缺名字'));
+  });
+
+  await test('prompt: assistant.tool_calls 与 tool 结果序列化', () => {
+    const b = buildPrompt({
+      messages: [
+        { role: 'user', content: '创建 a.txt' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'create_file', arguments: '{"path":"a.txt"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'call_1', name: 'create_file', content: '已创建' },
+      ],
+      tools: [{ type: 'function', function: { name: 'create_file', parameters: { type: 'object' } } }],
+    });
+    assert.ok(b.prompt.includes('<assistant>\n<tool_call>\n{"name":"create_file","arguments":{"path":"a.txt"}}\n</tool_call>\n</assistant>'));
+    assert.ok(b.prompt.includes('<tool_result tool_call_id="call_1" name="create_file">\n已创建\n</tool_result>'));
+  });
+
+  await test('prompt: 多段 content 压平，图片占位', () => {
+    assert.equal(
+      contentToText([{ type: 'text', text: 'hi' }, { type: 'image_url', image_url: { url: 'https://x' } }]),
+      'hi\n[图片已省略]'
+    );
+    assert.equal(contentToText(null), '');
+  });
+
+  await test('prompt: 超过上限抛 prompt_too_large', () => {
+    assert.throws(
+      () => buildPrompt({ messages: [{ role: 'user', content: 'x'.repeat(2000) }] }, { maxPromptChars: 1000 }),
+      (e) => e && e.code === 'prompt_too_large' && e.httpStatus === 400
+    );
+  });
+
+  // ---------------------------------------------------------------- toolcalls
+
+  await test('toolcalls: 单个块 + 前后文本', () => {
+    const t = parseAssistantOutput(
+      '好的。\n<tool_call>\n{"name":"create_file","arguments":{"path":"a.txt"}}\n</tool_call>\n',
+      { hasTools: true }
+    );
+    assert.equal(t.content, '好的。');
+    assert.equal(t.toolCalls.length, 1);
+    assert.equal(t.toolCalls[0].type, 'function');
+    assert.equal(t.toolCalls[0].function.name, 'create_file');
+    assert.deepEqual(JSON.parse(t.toolCalls[0].function.arguments), { path: 'a.txt' });
+    assert.ok(/^call_[0-9a-f]{24}$/.test(t.toolCalls[0].id));
+  });
+
+  await test('toolcalls: 多个块 + 代码围栏 + 字符串 arguments', () => {
+    const raw = [
+      '开始',
+      '<tool_call>{"name":"a","arguments":{"x":1}}</tool_call>',
+      '<tool_call>\n```json\n{"name":"b","arguments":"{\\"y\\":2}"}\n```\n</tool_call>',
+    ].join('\n');
+    const r = parseAssistantOutput(raw, { hasTools: true });
+    assert.equal(r.content, '开始');
+    assert.equal(r.toolCalls.length, 2);
+    assert.equal(r.toolCalls[0].function.name, 'a');
+    assert.equal(r.toolCalls[1].function.name, 'b');
+    assert.deepEqual(JSON.parse(r.toolCalls[1].function.arguments), { y: 2 });
+  });
+
+  await test('toolcalls: 无 tools 时不做转换', () => {
+    const raw = '<tool_call>{"name":"a","arguments":{}}</tool_call>';
+    const r = parseAssistantOutput(raw, { hasTools: false });
+    assert.equal(r.content, raw);
+    assert.equal(r.toolCalls.length, 0);
+  });
+
+  await test('toolcalls: 兜底解析纯 JSON 输出', () => {
+    const r = parseAssistantOutput('{"tool_calls":[{"name":"x","arguments":{"k":"v"}}]}', { hasTools: true });
+    assert.equal(r.content, null);
+    assert.equal(r.toolCalls.length, 1);
+    assert.equal(r.toolCalls[0].function.name, 'x');
+  });
+
+  await test('toolcalls: 非法 JSON 块原样保留为文本', () => {
+    const raw = '前<tool_call>not json</tool_call>后';
+    const r = parseAssistantOutput(raw, { hasTools: true });
+    assert.equal(r.toolCalls.length, 0);
+    assert.equal(r.content, raw);
+  });
+
+  await test('toolcalls: 容忍尾随逗号', () => {
+    const r = parseAssistantOutput('<tool_call>{"name":"a","arguments":{"x":1,},}</tool_call>', { hasTools: true });
+    assert.equal(r.toolCalls.length, 1);
+    assert.deepEqual(JSON.parse(r.toolCalls[0].function.arguments), { x: 1 });
+  });
+
+  // ------------------------------------------------------------ stream filter
+
+  await test('stream filter: 普通文本逐段放行', () => {
+    const f = new ToolCallStreamFilter(false);
+    const ev = [...f.feed('abc'), ...f.feed('def'), ...f.finish()];
+    assert.equal(ev.map((e) => e.text).join(''), 'abcdef');
+  });
+
+  await test('stream filter: 标签被切在 chunk 边界上', () => {
+    const f = new ToolCallStreamFilter(true);
+    const events = [];
+    for (const p of ['你好<to', 'ol_call>{"name":"a","arguments":{}}</tool', '_call>结束']) {
+      events.push(...f.feed(p));
+    }
+    events.push(...f.finish());
+    const text = events.filter((e) => e.type === 'text').map((e) => e.text).join('');
+    const calls = events.filter((e) => e.type === 'tool_call');
+    assert.equal(text, '你好结束');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].call.function.name, 'a');
+    assert.equal(f.toolCalls.length, 1);
+  });
+
+  await test('stream filter: 疑似标签前缀被扣留到 finish', () => {
+    const f = new ToolCallStreamFilter(true);
+    let joined = f.feed('hello <').filter((e) => e.type === 'text').map((e) => e.text).join('');
+    joined += f.finish().filter((e) => e.type === 'text').map((e) => e.text).join('');
+    assert.equal(joined, 'hello <');
+  });
+
+  await test('stream filter: 一次多个工具块', () => {
+    const f = new ToolCallStreamFilter(true);
+    const ev = f.feed('<tool_call>{"name":"a","arguments":{}}</tool_call><tool_call>{"name":"b","arguments":{}}</tool_call>');
+    assert.equal(ev.filter((e) => e.type === 'tool_call').length, 2);
+    assert.equal(f.finish().length, 0);
+  });
+
+  await test('stream filter: 解析失败的块按文本吐出', () => {
+    const f = new ToolCallStreamFilter(true);
+    const ev = [...f.feed('<tool_call>bad</tool_call>'), ...f.finish()];
+    const text = ev.filter((e) => e.type === 'text').map((e) => e.text).join('');
+    assert.equal(text, '<tool_call>bad</tool_call>');
+  });
+
+  // ---------------------------------------------------------------- auth etc.
+
+  await test('auth: Bearer 与 x-api-key 提取与校验', () => {
+    const req = (headers) => ({ headers });
+    assert.equal(extractToken(req({ authorization: 'Bearer abc' })), 'abc');
+    assert.equal(extractToken(req({ authorization: 'bearer abc' })), 'abc');
+    assert.equal(extractToken(req({ 'x-api-key': 'kk' })), 'kk');
+    assert.equal(extractToken(req({})), '');
+    assert.equal(isAuthorized(req({ authorization: 'Bearer key-one-123' }), ['key-one-123', 'key-two-456']), true);
+    assert.equal(isAuthorized(req({ authorization: 'Bearer nope' }), ['key-one-123']), false);
+    assert.equal(isAuthorized(req({}), ['key-one-123']), false);
+  });
+
+  await test('limiter: 并发上限 + 排队 + 队列满拒绝', async () => {
+    const lim = new Limiter(1, 1);
+    const r1 = await lim.acquire();
+    const p2 = lim.acquire();
+    let err3 = null;
+    try {
+      await lim.acquire();
+    } catch (e) {
+      err3 = e;
+    }
+    assert.equal(err3 && err3.code, 'queue_full');
+    assert.equal(lim.active, 1);
+    r1();
+    const r2 = await p2;
+    assert.equal(lim.active, 1);
+    r2();
+    assert.equal(lim.active, 0);
+  });
+
+  await test('usage: 估算', () => {
+    assert.equal(estimateTokens('你好'), 2);
+    assert.equal(estimateTokens('abcd'), 1);
+    const u = estimateUsage('abcd', '你好');
+    assert.deepEqual(u, { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 });
+  });
+
+  // --------------------------------------------------------------------- cli
+
+  await test('cli: buildArgs 顺序与参数覆盖', () => {
+    const args = buildArgs(
+      { workdir: '/tmp/x', model: 'm1', effort: 'low', permissionMode: 'ask_risky', extraArgs: ['--foo', 'bar'] },
+      { cliModel: 'm2', effort: 'high' }
+    );
+    assert.deepEqual(args, [
+      '-C', '/tmp/x',
+      '--output-format', 'stream-json',
+      '--model', 'm2',
+      '--effort', 'high',
+      '--permission-mode', 'ask_risky',
+      '--foo', 'bar',
+      '-p', '-',
+    ]);
+  });
+
+  await test('cli: resolveSpawnSpec 识别 node shebang 脚本', () => {
+    const spec = resolveSpawnSpec(FAKE_BIN);
+    assert.equal(spec.command, process.execPath);
+    assert.equal(spec.prefix[0], path.resolve(FAKE_BIN));
+  });
+
+  await test('cli: runDoubao 正常输出与流式回调', async () => {
+    const cfg = baseConfig();
+    const deltas = [];
+    const run = runDoubao({
+      prompt: '<user>你好</user>',
+      cliCfg: cfg.cli,
+      modelCfg: cfg.models[0],
+      onTextDelta: (d) => deltas.push(d),
+    });
+    const res = await run.done;
+    assert.equal(res.ok, true);
+    assert.equal(res.text, '回显：你好');
+    assert.equal(deltas.join(''), '回显：你好');
+    assert.equal(res.sessionId, 'fake-session-0001');
+  });
+
+  await test('cli: runDoubao 超时终止', async () => {
+    const cfg = baseConfig({ timeoutMs: 200 });
+    const run = runDoubao({ prompt: 'FAKE_SLOW <user>x</user>', cliCfg: cfg.cli });
+    const res = await run.done;
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'timeout');
+  });
+
+  await test('cli: runDoubao 外部取消', async () => {
+    const cfg = baseConfig({ timeoutMs: 5000 });
+    const ac = new AbortController();
+    const run = runDoubao({ prompt: 'FAKE_SLOW <user>x</user>', cliCfg: cfg.cli, signal: ac.signal });
+    setTimeout(() => ac.abort(), 50);
+    const res = await run.done;
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'aborted');
+  });
+
+  await test('cli: runDoubao 错误结果', async () => {
+    const cfg = baseConfig();
+    const res = await runDoubao({ prompt: 'FAKE_ERROR <user>x</user>', cliCfg: cfg.cli }).done;
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'cli_error');
+    assert.ok(res.message.includes('模拟错误'));
+  });
+
+  // ------------------------------------------------------------------ metrics
+
+  await test('metrics: 记录、汇总与快照', () => {
+    const m = new Metrics({ startedAtMs: Date.now() - 5000, maxRecent: 10 });
+    m.record({ model: 'm1', ok: true, status: 200, finish: 'stop', durationMs: 100, promptTokens: 10, completionTokens: 2 });
+    m.record({ model: 'm1', ok: false, status: 502, error: 'cli_error', finish: 'error', durationMs: 300 });
+    m.record({ model: 'm2', stream: true, ok: true, status: 200, finish: 'tool_calls', toolCalls: 2, durationMs: 200, promptTokens: 20, completionTokens: 5 });
+    m.recordAuthFailure();
+
+    const s = m.snapshot({ service: { version: 'x' }, runtime: { active: 1 } });
+    assert.equal(s.totals.requests, 3);
+    assert.equal(s.totals.ok, 2);
+    assert.equal(s.totals.failed, 1);
+    assert.equal(s.totals.successRate, 66.7);
+    assert.equal(s.totals.streaming, 1);
+    assert.equal(s.totals.toolCalls, 2);
+    assert.equal(s.totals.authFailures, 1);
+    assert.deepEqual(s.byStatus, { 200: 2, 502: 1 });
+    assert.deepEqual(s.byError, { cli_error: 1 });
+    assert.deepEqual(s.byFinish, { stop: 1, error: 1, tool_calls: 1 });
+    assert.equal(s.byModel.m1.requests, 2);
+    assert.equal(s.byModel.m1.ok, 1);
+    assert.equal(s.byModel.m1.failed, 1);
+    assert.equal(s.byModel.m1.avgMs, 200);
+    assert.equal(s.byModel.m2.toolCalls, 2);
+    assert.equal(s.byModel.m2.avgMs, 200);
+    assert.equal(s.latency.samples, 3);
+    assert.equal(s.latency.avgMs, 200);
+    assert.equal(s.latency.p50Ms, 200);
+    assert.equal(s.latency.p95Ms, 300);
+    assert.equal(s.latency.maxMs, 300);
+    assert.deepEqual(s.tokens, { prompt: 30, completion: 7, total: 37 });
+    assert.equal(s.recent.length, 3);
+    assert.equal(s.recent[0].model, 'm2');
+    assert.equal(s.recent[2].model, 'm1');
+    assert.equal(s.service.version, 'x');
+    assert.equal(s.runtime.active, 1);
+    assert.ok(s.uptimeMs >= 5000);
+    assert.ok(s.system.rssBytes > 0);
+  });
+
+  await test('metrics: 环形缓冲裁剪、最新在前、空快照', () => {
+    const empty = new Metrics().snapshot();
+    assert.equal(empty.totals.requests, 0);
+    assert.equal(empty.totals.successRate, null);
+    assert.equal(empty.latency.samples, 0);
+    assert.equal(empty.latency.avgMs, 0);
+    assert.deepEqual(empty.recent, []);
+
+    const m = new Metrics({ maxRecent: 3 });
+    for (let i = 0; i < 5; i++) m.record({ model: 'm', ok: true, status: 200, durationMs: 10 + i });
+    assert.equal(m.recent.length, 3);
+    assert.equal(m.recent[0].durationMs, 14);
+    assert.equal(m.recent[2].durationMs, 12);
+    assert.equal(m.snapshot().totals.requests, 5);
+  });
+
+  await test('metrics: 非法/缺省字段被规整，快照不含提示词字段', () => {
+    const m = new Metrics();
+    m.record({ model: 'm', ok: true, status: 200, durationMs: -5, toolCalls: 'x', promptTokens: NaN });
+    const s = m.snapshot();
+    const r = s.recent[0];
+    assert.equal(r.durationMs, 0);
+    assert.equal(r.toolCalls, 0);
+    assert.equal(r.promptTokens, 0);
+    assert.equal(r.error, null);
+    assert.equal('messages' in r, false);
+    assert.equal('content' in r, false);
+  });
+
+  // ---------------------------------------------------------------- dashboard
+
+  await test('config: dashboard 默认值与路径规范化', () => {
+    const cfg = normalizeConfig({ apiKeys: ['test-key-1234567890'] });
+    assert.deepEqual(cfg.dashboard, { enabled: true, path: '/admin', recentSize: 100 });
+
+    const c1 = normalizeConfig({ apiKeys: ['test-key-1234567890'], dashboard: { path: 'ops/panel/' } });
+    assert.equal(c1.dashboard.path, '/ops/panel');
+    const c2 = normalizeConfig({ apiKeys: ['test-key-1234567890'], dashboard: { path: '  ' } });
+    assert.equal(c2.dashboard.path, '/admin'); // 空路径回退默认
+
+    const base = { apiKeys: ['test-key-1234567890'] };
+    assert.throws(() => normalizeConfig({ ...base, dashboard: { path: '/' } }), /dashboard\.path/);
+    assert.throws(() => normalizeConfig({ ...base, dashboard: { path: '/v1/models' } }), /dashboard\.path/);
+    assert.throws(() => normalizeConfig({ ...base, dashboard: { path: '/v1/whatever' } }), /dashboard\.path/);
+    assert.throws(() => normalizeConfig({ ...base, dashboard: { path: '/healthz' } }), /dashboard\.path/);
+    assert.throws(() => normalizeConfig({ ...base, dashboard: { path: '/bad path!' } }), /dashboard\.path/);
+    assert.throws(() => normalizeConfig({ ...base, dashboard: { recentSize: 0 } }), /recentSize/);
+    assert.throws(() => normalizeConfig({ ...base, dashboard: { recentSize: 1001 } }), /recentSize/);
+    assert.throws(() => normalizeConfig({ ...base, dashboard: { enabled: 'yes' } }), /dashboard\.enabled/);
+  });
+
+  await test('config: dashboard 环境变量覆盖', () => {
+    const cfg = normalizeConfig(applyEnv(
+      merge(DEFAULTS, { apiKeys: ['test-key-1234567890'] }),
+      {
+        DOUBAO_API_DASHBOARD_ENABLED: 'false',
+        DOUBAO_API_DASHBOARD_PATH: '/ops/panel',
+        DOUBAO_API_DASHBOARD_RECENT_SIZE: '42',
+      }
+    ));
+    assert.equal(cfg.dashboard.enabled, false);
+    assert.equal(cfg.dashboard.path, '/ops/panel');
+    assert.equal(cfg.dashboard.recentSize, 42);
+
+    const cfg2 = normalizeConfig(applyEnv(
+      merge(DEFAULTS, { apiKeys: ['test-key-1234567890'] }),
+      { DOUBAO_API_DASHBOARD_ENABLED: '0' }
+    ));
+    assert.equal(cfg2.dashboard.enabled, false);
+  });
+
+  await test('keystore: 调用记录落盘重载后保持最新在前且保留最新记录', () => {
+    const file = path.join(__dirname, '.tmp', 'keystore-order.json');
+    try { fs.unlinkSync(file); } catch { /* 忽略 */ }
+    const s1 = new KeyStore({ file, seedKeys: ['seed-key-123456'], flushDelayMs: 0, maxCalls: 100 });
+    for (let i = 1; i <= 120; i++) s1.addCall({ callId: 'c' + i, ts: i, ok: true });
+    s1.close();
+    const s2 = new KeyStore({ file, flushDelayMs: 0, maxCalls: 100 });
+    assert.equal(s2.calls[0].callId, 'c120');
+    assert.equal(s2.calls[s2.calls.length - 1].callId, 'c21');
+    assert.equal(s2.listCalls({ limit: 10 }).items[0].callId, 'c120');
+    s2.close();
+  });
+
+  await test('acp: session/request_permission 用原 id 回标准 cancelled result', () => {
+    const s = Object.create(AcpSession.prototype);
+    s.pending = new Map();
+    s.updateListeners = new Set();
+    const sent = [];
+    s._send = (obj) => sent.push(obj);
+    s._onMessage({ jsonrpc: '2.0', id: 7, method: 'session/request_permission', params: { toolCall: {} } });
+    assert.deepEqual(sent, [{ jsonrpc: '2.0', id: 7, result: { outcome: { outcome: 'cancelled' } } }]);
+  });
+
+  await test('acp: 并发 _get 只启动一个常驻进程（不击穿 maxResident）', async () => {
+    const pool = new AcpPool({ maxResident: 1 });
+    let starts = 0;
+    pool._start = async (keyId) => {
+      starts += 1;
+      await new Promise((r) => setTimeout(r, 20));
+      const s = { keyId, dead: false, touch() {}, stop() {} };
+      pool.sessions.set(keyId, s);
+      return s;
+    };
+    const [a, b] = await Promise.all([pool._get('k1', null), pool._get('k1', null)]);
+    assert.equal(starts, 1);
+    assert.equal(a, b);
+    assert.equal(pool.status().active, 1);
+  });
+
+  await test('acp: 常驻会话意外退出后从池中摘除', () => {
+    const pool = new AcpPool({ maxResident: 1 });
+    const s = new AcpSession({ keyId: 'k1', workdir: WORKDIR, cliBin: FAKE_BIN });
+    s.onDead = (kid, sess) => { if (pool.sessions.get(kid) === sess) pool.sessions.delete(kid); };
+    pool.sessions.set('k1', s);
+    assert.equal(pool.status().active, 1);
+    s._die(new Error('mock exit'));
+    assert.equal(pool.status().active, 0);
+    assert.equal(pool.sessions.size, 0);
+  });
+
+  await test('acp: session/new 失败时 done 返回结果对象而不 reject', async () => {
+    const pool = new AcpPool({ maxResident: 1 });
+    const fake = {
+      keyId: 'k1', dead: false, queue: Promise.resolve(), updateListeners: new Set(),
+      touch() {},
+      newSession: async () => { throw new Error('ACP session/new 超时'); },
+      setConfig: async () => {},
+      request: async () => ({}),
+      notify() {},
+    };
+    pool.sessions.set('k1', fake);
+    const res = await pool.run({ prompt: 'hi', keyId: 'k1' }).done;
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'cli_error');
+    assert.match(res.message, /session\/new/);
+  });
+
+  await test('dashboard: 新建/编辑失败留在原表单报错，不替换或关闭表单弹窗', () => {
+    const html = fs.readFileSync(path.join(__dirname, '..', 'lib', 'dashboard.html'), 'utf8');
+    for (const [fnName, endMarker, apiMark, okLabel] of [
+      ['function showNewKeyModal()', 'function showEditKeyModal', "api('/keys'", 'btn.textContent = \'创建\''],
+      ['function showEditKeyModal(k)', 'function applyCallFilter', "api('/keys/'+k.id", 'btn.textContent = \'保存\''],
+    ]) {
+      const start = html.indexOf(fnName);
+      const end = html.indexOf(endMarker);
+      assert.ok(start > 0 && end > start, fnName + ' 应存在');
+      const fn = html.slice(start, end);
+      assert.ok(fn.includes('id="formErr"'), '弹窗内要有错误提示容器');
+      const callIdx = fn.indexOf(apiMark);
+      assert.ok(callIdx > 0);
+      const tail = fn.slice(callIdx);
+      assert.ok(tail.includes('showFormError(e.message'), '失败要调用 showFormError 显示原因');
+      assert.ok(tail.includes('btn.disabled = false'), '失败后恢复提交按钮');
+      assert.ok(tail.includes(okLabel), '失败后恢复按钮文案');
+      const catchPart = tail.slice(tail.indexOf('.catch('));
+      assert.ok(!catchPart.includes('openModal(') && !catchPart.includes('closeModal('), '失败分支不得替换或关闭弹窗');
+    }
+    assert.ok(!/用户视角|提供商视角/.test(html), '不应再出现用户视角/提供商视角文案');
+    assert.ok(!/[^a-zA-Z]confirm\(/.test(html), '不使用原生 confirm，统一自定义确认弹窗');
+    assert.ok(html.includes('if(token && !modalOpen) refresh();'), '弹窗打开时不自动刷新');
+    const selM = html.match(/<select id="setMaxResident"[\s\S]*?<\/select>/);
+    assert.ok(selM, 'setMaxResident 应为下拉选择');
+    for (let i = 0; i <= 10; i++) assert.ok(selM[0].includes('value="' + i + '"'), '缺少选项 ' + i);
+    assert.ok(html.indexOf('id="residentSettingsPanel"') > html.indexOf('id="tabOverview"'));
+    assert.ok(html.indexOf('id="residentSettingsPanel"') < html.indexOf('id="tabKeys"'));
+    assert.ok(html.indexOf('id="callsFilterPanel"') > html.indexOf('id="tabKeys"'));
+    assert.ok(html.indexOf('id="callsFilterPanel"') < html.indexOf('id="tabCalls"'));
+  });
+
+  await test('limiter: 排队中 abort 立即出队且不占名额', async () => {
+    const lim = new Limiter(1, 2);
+    const r1 = await lim.acquire();
+    const ac = new AbortController();
+    const p2 = lim.acquire(ac.signal);
+    assert.equal(lim.queue.length, 1);
+    ac.abort();
+    await assert.rejects(p2, (e) => e.code === 'client_aborted');
+    assert.equal(lim.queue.length, 0);
+    r1();
+    assert.equal(lim.active, 0);
+  });
+
+  await test('keystore: settings 持久化且非法值不落盘', () => {
+    const file = path.join(__dirname, '.tmp', 'keystore-settings.json');
+    try { fs.unlinkSync(file); } catch { /* 忽略 */ }
+    const s1 = new KeyStore({ file, flushDelayMs: 0 });
+    assert.deepEqual(s1.getSettings(), {});
+    assert.equal(s1.setSettings({ maxResidentSessions: 2 }).maxResidentSessions, 2);
+    assert.equal(s1.setSettings({ maxResidentSessions: null }), null);
+    assert.equal(s1.setSettings({ maxResidentSessions: 99 }), null);
+    assert.equal(s1.getSettings().maxResidentSessions, 2);
+    s1.close();
+    const s2 = new KeyStore({ file, flushDelayMs: 0 });
+    assert.equal(s2.getSettings().maxResidentSessions, 2);
+  });
+
+  await test('acp: setMaxResident 调小按最久未用释放多余会话', () => {
+    const pool = new AcpPool({ maxResident: 3 });
+    const mk = (keyId, lastUsedAt) => ({ keyId, lastUsedAt, dead: false, touch() {}, stop() {} });
+    pool.sessions.set('a', mk('a', 100));
+    pool.sessions.set('b', mk('b', 300));
+    pool.sessions.set('c', mk('c', 200));
+    assert.equal(pool.setMaxResident(2), 2);
+    assert.equal(pool.sessions.size, 2);
+    assert.ok(!pool.sessions.has('a'));
+    assert.equal(pool.setMaxResident(1), 1);
+    assert.ok(!pool.sessions.has('c'));
+    assert.ok(pool.sessions.has('b'));
+    assert.equal(pool.setMaxResident(99), null);
+    assert.equal(pool.setMaxResident(null), null);
+    assert.equal(pool.maxResident, 1);
+  });
+
+  await test('keystore: update enabled 容忍字符串布尔，不会把 "true" 当停用', () => {
+    const ks = new KeyStore({ flushDelayMs: 0 });
+    const c = ks.create({ name: 't' });
+    assert.equal(ks.update(c.record.id, { enabled: 'true' }).enabled, true);
+    assert.equal(ks.update(c.record.id, { enabled: 'false' }).enabled, false);
+    assert.equal(ks.update(c.record.id, { enabled: 'banana' }).enabled, false);
+  });
+
+  await test('store: clip 按码点截断不切坏代理对', () => {
+    const out = clip('a😀b', 2);
+    assert.ok(out.startsWith('a😀'));
+    assert.ok(out.endsWith('[已截断]'));
+    assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(out));
+  });
+
+  console.log(`\nunit: ${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exitCode = 1;
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

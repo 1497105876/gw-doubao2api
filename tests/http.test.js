@@ -1,0 +1,832 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+
+const { normalizeConfig } = require('../lib/config');
+const { createLogger } = require('../lib/logger');
+const { createApp } = require('../server');
+
+const FAKE_BIN = path.join(__dirname, 'fake-doubao.js');
+const TMP_DIR = path.join(__dirname, '.tmp');
+const WORKDIR = path.join(TMP_DIR, 'workdir');
+const LOG_FILE = path.join(TMP_DIR, 'fake-invocations.log');
+const KEY = 'test-key-1234567890';
+const AUTH = { authorization: 'Bearer ' + KEY, 'content-type': 'application/json' };
+const ADMIN_PASSWORD = 'test-admin-password-123';
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log('  ok   ' + name);
+  } catch (e) {
+    failed += 1;
+    console.log(' FAIL  ' + name);
+    console.log('       ' + String((e && e.stack) || e).split('\n').slice(0, 4).join('\n       '));
+  }
+}
+
+function makeApp(cliOverrides = {}, limitsOverrides = {}, extra = {}) {
+  const cfg = normalizeConfig({
+    host: '127.0.0.1',
+    port: 0,
+    apiKeys: [KEY],
+    logLevel: 'silent',
+    maxResidentSessions: 0,
+    stateFile: path.join(TMP_DIR, 'state.json'),
+    sessionsDir: path.join(TMP_DIR, 'sessions'),
+    adminPassword: ADMIN_PASSWORD,
+    ...extra,
+    cli: {
+      bin: FAKE_BIN,
+      workdir: WORKDIR,
+      timeoutMs: 5000,
+      maxConcurrent: 2,
+      maxQueue: 4,
+      ...cliOverrides,
+    },
+    limits: limitsOverrides,
+    models: [
+      { id: 'doubao-cli' },
+      { id: 'doubao-cli-high', effort: 'high' },
+    ],
+  });
+  const app = createApp(cfg, { log: createLogger('silent') });
+  return app;
+}
+
+async function start(app) {
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  return `http://127.0.0.1:${port}`;
+}
+
+async function loginAdmin(base, password = ADMIN_PASSWORD, dashPath = '/admin') {
+  const res = await fetch(base + dashPath + '/api/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  if (res.status !== 200) return { 'x-admin-token': 'invalid' };
+  const j = await res.json();
+  return { 'x-admin-token': j.token };
+}
+
+async function postChat(base, body, headers = AUTH) {
+  return fetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    headers,
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+}
+
+async function readSSE(res) {
+  const text = await res.text();
+  const events = [];
+  for (const block of text.split('\n\n')) {
+    for (const line of block.split('\n')) {
+      if (!line.startsWith('data: ')) continue;
+      const payload = line.slice(6);
+      events.push(payload === '[DONE]' ? '[DONE]' : JSON.parse(payload));
+    }
+  }
+  return events;
+}
+
+function readInvocations() {
+  try {
+    return fs.readFileSync(LOG_FILE, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+
+async function waitFor(fn, timeoutMs = 3000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await fn()) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return false;
+}
+
+async function main() {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  fs.rmSync(LOG_FILE, { force: true });
+  for (const f of ['state.json', 'custom-state.json', 'off-state.json']) fs.rmSync(path.join(TMP_DIR, f), { force: true });
+  for (const d of ['sessions', 'custom-sessions', 'off-sessions']) fs.rmSync(path.join(TMP_DIR, d), { recursive: true, force: true });
+  process.env.FAKE_DOUBAO_LOG = LOG_FILE;
+
+  const app = makeApp();
+  const base = await start(app);
+
+  try {
+    // ------------------------------------------------------------ 基础路由
+
+    await test('GET /healthz 免鉴权返回 ok', async () => {
+      const res = await fetch(base + '/healthz');
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { status: 'ok' });
+    });
+
+    await test('GET / 返回服务信息', async () => {
+      const res = await fetch(base + '/');
+      assert.equal(res.status, 200);
+      const j = await res.json();
+      assert.equal(j.name, 'gw-doubao2api');
+      assert.ok(Array.isArray(j.endpoints));
+    });
+
+    await test('GET /v1/models 无 key 返回 401', async () => {
+      const res = await fetch(base + '/v1/models');
+      assert.equal(res.status, 401);
+      const j = await res.json();
+      assert.equal(j.error.code, 'invalid_api_key');
+    });
+
+    await test('GET /v1/models 错误 key 返回 401', async () => {
+      const res = await fetch(base + '/v1/models', { headers: { authorization: 'Bearer wrong-key-000' } });
+      assert.equal(res.status, 401);
+    });
+
+    await test('x-api-key 也能鉴权；模型列表正确', async () => {
+      const res = await fetch(base + '/v1/models', { headers: { 'x-api-key': KEY } });
+      assert.equal(res.status, 200);
+      const j = await res.json();
+      assert.equal(j.object, 'list');
+      assert.deepEqual(j.data.map((m) => m.id), ['doubao-cli', 'doubao-cli-high']);
+      assert.equal(j.data[0].object, 'model');
+    });
+
+    await test('未知路由 404、方法不对 405', async () => {
+      const r1 = await fetch(base + '/v1/nope', { headers: AUTH });
+      assert.equal(r1.status, 404);
+      assert.equal((await r1.json()).error.code, 'not_found');
+      const r2 = await fetch(base + '/v1/chat/completions', { headers: AUTH });
+      assert.equal(r2.status, 405);
+      assert.equal((await r2.json()).error.code, 'method_not_allowed');
+    });
+
+    // ------------------------------------------------------------ 请求校验
+
+    await test('非法 JSON → 400 invalid_json', async () => {
+      const res = await postChat(base, '{bad json');
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'invalid_json');
+    });
+
+    await test('messages 缺失 → 400 invalid_messages', async () => {
+      const res = await postChat(base, { model: 'doubao-cli' });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'invalid_messages');
+    });
+
+    await test('未知模型 → 404 model_not_found', async () => {
+      const res = await postChat(base, { model: 'nope', messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(res.status, 404);
+      assert.equal((await res.json()).error.code, 'model_not_found');
+    });
+
+    // ------------------------------------------------------------ 非流式
+
+    await test('非流式：正常文本响应', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        messages: [{ role: 'user', content: '你好呀' }],
+      });
+      assert.equal(res.status, 200);
+      const j = await res.json();
+      assert.equal(j.object, 'chat.completion');
+      assert.equal(j.model, 'doubao-cli');
+      assert.ok(j.id.startsWith('chatcmpl-'));
+      assert.equal(j.choices[0].message.role, 'assistant');
+      assert.equal(j.choices[0].message.content, '回显：你好呀');
+      assert.equal(j.choices[0].finish_reason, 'stop');
+      assert.ok(j.usage.prompt_tokens > 0);
+      assert.ok(j.usage.total_tokens >= j.usage.completion_tokens);
+    });
+
+    await test('不传 model 时使用第一个模型', async () => {
+      const res = await postChat(base, { messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(res.status, 200);
+      const j = await res.json();
+      assert.equal(j.model, 'doubao-cli');
+      assert.equal(j.choices[0].message.content, '回显：hi');
+    });
+
+    await test('模型映射 CLI 参数：--effort / -C / --permission-mode / stdin', async () => {
+      const before = readInvocations().length;
+      const res = await postChat(base, {
+        model: 'doubao-cli-high',
+        messages: [{ role: 'user', content: '查看参数' }],
+      });
+      assert.equal(res.status, 200);
+      const inv = readInvocations();
+      assert.ok(inv.length > before);
+      const argv = inv[inv.length - 1].argv;
+      const joined = argv.join('\u0000');
+      assert.ok(argv.includes('-C'));
+      assert.ok(argv.includes(WORKDIR));
+      assert.ok(joined.includes('--output-format\u0000stream-json'));
+      assert.ok(joined.includes('--effort\u0000high'));
+      assert.ok(joined.includes('--permission-mode\u0000ask_always'));
+      assert.deepEqual(argv.slice(-2), ['-p', '-']);
+    });
+
+    await test('非流式：工具调用解析为 tool_calls', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        messages: [{ role: 'user', content: 'FAKE_TOOLCALL 请帮我创建 hello.txt' }],
+        tools: [{
+          type: 'function',
+          function: {
+            name: 'create_file',
+            description: '创建文件',
+            parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } },
+          },
+        }],
+      });
+      assert.equal(res.status, 200);
+      const j = await res.json();
+      const msg = j.choices[0].message;
+      assert.equal(j.choices[0].finish_reason, 'tool_calls');
+      assert.equal(msg.role, 'assistant');
+      assert.ok(msg.content.includes('好的，我来创建文件。'));
+      assert.equal(msg.tool_calls.length, 1);
+      assert.equal(msg.tool_calls[0].type, 'function');
+      assert.equal(msg.tool_calls[0].function.name, 'create_file');
+      assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { path: 'hello.txt', content: 'hello world' });
+      assert.ok(/^call_/.test(msg.tool_calls[0].id));
+    });
+
+    await test('非流式：thinking → reasoning_content', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        messages: [{ role: 'user', content: 'FAKE_THINK 想一想' }],
+      });
+      assert.equal(res.status, 200);
+      const j = await res.json();
+      assert.equal(j.choices[0].message.reasoning_content, '先想一下再回答。');
+      assert.equal(j.choices[0].message.content, '想好了，这是回答。');
+    });
+
+    await test('非流式：CLI 报错 → 502 cli_error', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        messages: [{ role: 'user', content: 'FAKE_ERROR 出错' }],
+      });
+      assert.equal(res.status, 502);
+      const j = await res.json();
+      assert.equal(j.error.code, 'cli_error');
+      assert.ok(j.error.message.includes('模拟错误'));
+    });
+
+    // ------------------------------------------------------------ 流式
+
+    await test('流式：文本 chunk + finish_reason + [DONE]', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        stream: true,
+        messages: [{ role: 'user', content: '流式你好' }],
+      });
+      assert.equal(res.status, 200);
+      assert.ok(String(res.headers.get('content-type')).includes('text/event-stream'));
+      const events = await readSSE(res);
+      assert.equal(events[events.length - 1], '[DONE]');
+      const chunks = events.slice(0, -1);
+      assert.equal(chunks[0].choices[0].delta.role, 'assistant');
+      const text = chunks.map((c) => (c.choices && c.choices[0] && c.choices[0].delta && c.choices[0].delta.content) || '').join('');
+      assert.equal(text, '回显：流式你好');
+      const last = chunks[chunks.length - 1];
+      assert.equal(last.choices[0].finish_reason, 'stop');
+      assert.equal(chunks.length > 2, true);
+    });
+
+    await test('流式：工具调用（标签跨 chunk）+ tool_calls delta', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        stream: true,
+        messages: [{ role: 'user', content: 'FAKE_TOOLCALL 流式建文件' }],
+        tools: [{ type: 'function', function: { name: 'create_file', parameters: { type: 'object' } } }],
+      });
+      assert.equal(res.status, 200);
+      const events = await readSSE(res);
+      assert.equal(events[events.length - 1], '[DONE]');
+      const chunks = events.slice(0, -1);
+      const text = chunks.map((c) => (c.choices && c.choices[0] && c.choices[0].delta && c.choices[0].delta.content) || '').join('');
+      assert.ok(text.includes('好的，我来创建文件。'));
+      assert.ok(!text.includes('<tool_call>'));
+      const tcChunks = chunks.filter((c) => c.choices && c.choices[0] && c.choices[0].delta && c.choices[0].delta.tool_calls);
+      assert.equal(tcChunks.length, 1);
+      const tc = tcChunks[0].choices[0].delta.tool_calls[0];
+      assert.equal(tc.index, 0);
+      assert.equal(tc.type, 'function');
+      assert.equal(tc.function.name, 'create_file');
+      assert.deepEqual(JSON.parse(tc.function.arguments), { path: 'hello.txt', content: 'hello world' });
+      assert.equal(chunks[chunks.length - 1].choices[0].finish_reason, 'tool_calls');
+    });
+
+    await test('流式：stream_options.include_usage 输出 usage chunk', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: 'user', content: '用量' }],
+      });
+      const events = await readSSE(res);
+      const usageChunk = events.slice(0, -1).find((c) => c.usage);
+      assert.ok(usageChunk);
+      assert.deepEqual(usageChunk.choices, []);
+      assert.ok(usageChunk.usage.prompt_tokens > 0);
+    });
+
+    await test('流式：thinking 走 reasoning_content delta', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        stream: true,
+        messages: [{ role: 'user', content: 'FAKE_THINK 流式想想' }],
+      });
+      const events = await readSSE(res);
+      const think = events.slice(0, -1)
+        .map((c) => (c.choices && c.choices[0] && c.choices[0].delta && c.choices[0].delta.reasoning_content) || '')
+        .join('');
+      assert.equal(think, '先想一下再回答。');
+    });
+
+    await test('流式：CLI 报错时发送 error 事件后 [DONE]', async () => {
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        stream: true,
+        messages: [{ role: 'user', content: 'FAKE_ERROR 流式出错' }],
+      });
+      assert.equal(res.status, 200);
+      const events = await readSSE(res);
+      assert.equal(events[events.length - 1], '[DONE]');
+      const errEv = events.find((e) => e && e.error);
+      assert.ok(errEv);
+      assert.equal(errEv.error.code, 'cli_error');
+    });
+
+    // ------------------------------------------------------------ 超时
+
+    await test('CLI 超时 → 504 timeout', async () => {
+      const slowApp = makeApp({ timeoutMs: 200 });
+      const slowBase = await start(slowApp);
+      try {
+        const res = await postChat(slowBase, {
+          model: 'doubao-cli',
+          messages: [{ role: 'user', content: 'FAKE_SLOW 慢任务' }],
+        });
+        assert.equal(res.status, 504);
+        const j = await res.json();
+        assert.equal(j.error.code, 'timeout');
+      } finally {
+        await slowApp.close();
+      }
+    });
+
+    // ------------------------------------------------------------ 并发
+
+    await test('并发 1 + 队列 1：第三个请求 429 queue_full，前两个正常', async () => {
+      const limApp = makeApp({ maxConcurrent: 1, maxQueue: 1 });
+      const limBase = await start(limApp);
+      try {
+        const before = readInvocations().length;
+        const p1 = postChat(limBase, {
+          model: 'doubao-cli',
+          messages: [{ role: 'user', content: 'FAKE_SLOW 一' }],
+        });
+        await waitFor(() => readInvocations().length > before, 3000);
+        const p2 = postChat(limBase, {
+          model: 'doubao-cli',
+          messages: [{ role: 'user', content: 'FAKE_SLOW 二' }],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        const r3 = await postChat(limBase, {
+          model: 'doubao-cli',
+          messages: [{ role: 'user', content: '第三个' }],
+        });
+        assert.equal(r3.status, 429);
+        assert.equal((await r3.json()).error.code, 'queue_full');
+
+        const r1 = await p1;
+        const r2 = await p2;
+        assert.equal(r1.status, 200);
+        assert.equal(r2.status, 200);
+        assert.equal((await r1.json()).choices[0].message.content, '回显：FAKE_SLOW 一');
+        assert.equal((await r2.json()).choices[0].message.content, '回显：FAKE_SLOW 二');
+      } finally {
+        await limApp.close();
+      }
+    });
+
+    // ------------------------------------------------------------ 体积 / 长度
+
+    await test('请求体超限 → 413 request_too_large', async () => {
+      const smallApp = makeApp({}, { maxBodyBytes: 1024 });
+      const smallBase = await start(smallApp);
+      try {
+        const res = await postChat(smallBase, {
+          model: 'doubao-cli',
+          messages: [{ role: 'user', content: 'x'.repeat(4000) }],
+        });
+        assert.equal(res.status, 413);
+        assert.equal((await res.json()).error.code, 'request_too_large');
+      } finally {
+        await smallApp.close();
+      }
+    });
+
+    await test('提示词超限 → 400 prompt_too_large', async () => {
+      const smallApp = makeApp({}, { maxPromptChars: 1000 });
+      const smallBase = await start(smallApp);
+      try {
+        const res = await postChat(smallBase, {
+          model: 'doubao-cli',
+          messages: [{ role: 'user', content: 'x'.repeat(2000) }],
+        });
+        assert.equal(res.status, 400);
+        assert.equal((await res.json()).error.code, 'prompt_too_large');
+      } finally {
+        await smallApp.close();
+      }
+    });
+
+    // ------------------------------------------------------------ 监控看板
+
+    const ADMIN = await loginAdmin(base);
+
+    await test('请求体未发完就断开：记录 client_aborted 且服务不崩', async () => {
+      const port = app.server.address().port;
+      await new Promise((resolve) => {
+        const sock = net.connect(port, '127.0.0.1', () => {
+          sock.write(
+            'POST /v1/chat/completions HTTP/1.1\r\n' +
+            'Host: 127.0.0.1\r\n' +
+            'Authorization: Bearer ' + KEY + '\r\n' +
+            'Content-Type: application/json\r\n' +
+            'Content-Length: 1000\r\n\r\n' +
+            '{"model":"doubao-cli","messages":[{"role":"user"'
+          );
+          setTimeout(() => { sock.destroy(); resolve(); }, 100);
+        });
+        sock.on('error', () => resolve());
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      const calls = await (await fetch(base + '/admin/api/calls?status=0', { headers: ADMIN })).json();
+      assert.ok(calls.items.some((c) => c.error === 'client_aborted'));
+      assert.equal((await fetch(base + '/healthz')).status, 200);
+    });
+
+    await test('GET /admin 返回控制台页面（免鉴权、带 CSP、页面不含 API Key）', async () => {
+      const res = await fetch(base + '/admin');
+      assert.equal(res.status, 200);
+      assert.ok(String(res.headers.get('content-type')).includes('text/html'));
+      assert.ok(String(res.headers.get('content-security-policy')).includes("default-src 'none'"));
+      assert.equal(res.headers.get('x-frame-options'), 'DENY');
+      const html = await res.text();
+      assert.ok(html.includes('gw-doubao2api 控制台'));
+      assert.ok(!html.includes(KEY));
+    });
+
+    await test('管理密码登录与鉴权；未登录 401、POST 405', async () => {
+      const j0 = await (await fetch(base + '/')).json();
+      assert.ok(j0.endpoints.includes('/admin'));
+      const bad = await loginAdmin(base, 'wrong-password');
+      assert.equal((await fetch(base + '/admin/api/keys', { headers: bad })).status, 401);
+      const r1 = await fetch(base + '/admin/api/stats');
+      assert.equal(r1.status, 401);
+      assert.equal((await r1.json()).error.code, 'admin_auth_required');
+      const r2 = await fetch(base + '/admin/api/stats', { method: 'POST', headers: ADMIN, body: '{}' });
+      assert.equal(r2.status, 405);
+      assert.equal((await r2.json()).error.code, 'method_not_allowed');
+    });
+
+    await test('看板统计：成功请求入账、结构完整、不含提示词与 Key', async () => {
+      const before = await (await fetch(base + '/admin/api/stats', { headers: ADMIN })).json();
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        messages: [{ role: 'user', content: '看板统计秘密文本' }],
+      });
+      assert.equal(res.status, 200);
+      await res.json();
+      const after = await (await fetch(base + '/admin/api/stats', { headers: ADMIN })).json();
+
+      assert.equal(after.totals.requests, before.totals.requests + 1);
+      assert.equal(after.totals.ok, before.totals.ok + 1);
+      assert.equal(after.service.version, require('../package.json').version);
+      assert.deepEqual(after.service.models, ['doubao-cli', 'doubao-cli-high']);
+      assert.equal(after.runtime.maxConcurrent, 2);
+      assert.equal(after.runtime.active, 0);
+      assert.equal(after.runtime.queued, 0);
+      assert.ok(after.latency.samples >= 1);
+      assert.ok(after.system.rssBytes > 0);
+      const r = after.recent[0];
+      assert.equal(r.model, 'doubao-cli');
+      assert.equal(r.ok, true);
+      assert.equal(r.status, 200);
+      assert.equal(r.finish, 'stop');
+      assert.equal(r.stream, false);
+      assert.ok(r.durationMs > 0);
+      assert.ok(r.promptTokens > 0 && r.completionTokens > 0);
+      assert.ok(!JSON.stringify(after).includes('看板统计秘密文本'));
+      assert.ok(!JSON.stringify(after).includes(KEY));
+      assert.equal(after.byModel['doubao-cli'].requests, before.byModel['doubao-cli'].requests + 1);
+    });
+
+    await test('看板统计：流式工具调用、CLI 失败、模型不存在均入账', async () => {
+      const before = await (await fetch(base + '/admin/api/stats', { headers: ADMIN })).json();
+      const r1 = await postChat(base, {
+        model: 'doubao-cli',
+        stream: true,
+        messages: [{ role: 'user', content: 'FAKE_TOOLCALL 统计' }],
+        tools: [{ type: 'function', function: { name: 'create_file', parameters: { type: 'object' } } }],
+      });
+      assert.equal(r1.status, 200);
+      await readSSE(r1);
+
+      const r2 = await postChat(base, { model: 'doubao-cli', messages: [{ role: 'user', content: 'FAKE_ERROR 统计' }] });
+      assert.equal(r2.status, 502);
+      await r2.json();
+
+      const r3 = await postChat(base, { model: 'nope', messages: [{ role: 'user', content: 'x' }] });
+      assert.equal(r3.status, 404);
+      await r3.json();
+
+      const after = await (await fetch(base + '/admin/api/stats', { headers: ADMIN })).json();
+      assert.equal(after.totals.requests, before.totals.requests + 3);
+      assert.equal(after.totals.failed, before.totals.failed + 2);
+      assert.equal(after.totals.streaming, before.totals.streaming + 1);
+      assert.equal(after.totals.toolCalls, before.totals.toolCalls + 1);
+      assert.equal(after.byError.cli_error, (before.byError.cli_error || 0) + 1);
+      assert.equal(after.byError.model_not_found, (before.byError.model_not_found || 0) + 1);
+      // 最新在前：404 → 502 → 流式 tool_calls
+      assert.equal(after.recent[0].status, 404);
+      assert.equal(after.recent[0].ok, false);
+      assert.equal(after.recent[0].error, 'model_not_found');
+      assert.equal(after.recent[1].status, 502);
+      assert.equal(after.recent[1].error, 'cli_error');
+      assert.equal(after.recent[2].stream, true);
+      assert.equal(after.recent[2].ok, true);
+      assert.equal(after.recent[2].finish, 'tool_calls');
+      assert.equal(after.recent[2].toolCalls, 1);
+    });
+
+    await test('dashboard.enabled=false 时看板路由返回 404', async () => {
+      const offApp = makeApp({}, {}, { dashboard: { enabled: false }, stateFile: path.join(TMP_DIR, 'off-state.json'), sessionsDir: path.join(TMP_DIR, 'off-sessions') });
+      const offBase = await start(offApp);
+      try {
+        assert.equal((await fetch(offBase + '/admin')).status, 404);
+        assert.equal((await fetch(offBase + '/admin/api/stats', { headers: await loginAdmin(offBase) })).status, 404);
+        const j = await (await fetch(offBase + '/')).json();
+        assert.ok(!j.endpoints.includes('/admin'));
+      } finally {
+        await offApp.close();
+      }
+    });
+
+    await test('自定义 dashboard.path 与 recentSize 生效', async () => {
+      const customApp = makeApp({}, {}, { dashboard: { path: '/ops/panel', recentSize: 2 }, stateFile: path.join(TMP_DIR, 'custom-state.json'), sessionsDir: path.join(TMP_DIR, 'custom-sessions') });
+      const customBase = await start(customApp);
+      try {
+        assert.equal((await fetch(customBase + '/admin')).status, 404);
+        const page = await fetch(customBase + '/ops/panel');
+        assert.equal(page.status, 200);
+        assert.ok((await page.text()).includes('gw-doubao2api 控制台'));
+        assert.equal((await fetch(customBase + '/ops/panel/api/stats')).status, 401);
+        for (const content of ['一', '二', '三']) {
+          const r = await postChat(customBase, { messages: [{ role: 'user', content }] });
+          assert.equal(r.status, 200);
+          await r.json();
+        }
+        const s = await (await fetch(customBase + '/ops/panel/api/stats', { headers: await loginAdmin(customBase, ADMIN_PASSWORD, '/ops/panel') })).json();
+        assert.equal(s.totals.requests, 3);
+        assert.equal(s.recent.length, 2);
+      } finally {
+        await customApp.close();
+      }
+    });
+
+    // ------------------------------------------------------------ Key 管理与明细
+    await test('Key 管理：新建、明文只显示一次、启停、重置、会话策略、调用明细与 session 正文', async () => {
+      const stFile = path.join(TMP_DIR, 'mgr-state.json');
+      const seDir = path.join(TMP_DIR, 'mgr-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const mgr = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir });
+      const mgrBase = await start(mgr);
+      try {
+        const A = await loginAdmin(mgrBase);
+        assert.equal((await fetch(mgrBase + '/v1/models')).status, 401);
+
+        const c1 = await (await fetch(mgrBase + '/admin/api/keys', {
+          method: 'POST', headers: Object.assign({'content-type':'application/json'}, A),
+          body: JSON.stringify({ name: '主用 Key', sessionPolicy: { mode: 'idle', idleMinutes: 15 } }),
+        })).json();
+        assert.ok(c1.key && c1.key.length >= 8);
+        assert.equal(c1.record.name, '主用 Key');
+        assert.equal(c1.record.sessionPolicy.mode, 'idle');
+        assert.equal(c1.record.sessionPolicy.idleMinutes, 15);
+
+        const keys = await (await fetch(mgrBase + '/admin/api/keys', { headers: A })).json();
+        assert.equal(keys.keys.length, 1);
+        assert.ok(!JSON.stringify(keys).includes(c1.key));
+        assert.ok(!keys.keys[0].hash);
+
+        const h1 = { authorization: 'Bearer ' + c1.key, 'content-type': 'application/json' };
+        assert.equal((await fetch(mgrBase + '/v1/models', { headers: h1 })).status, 200);
+        const chat = await postChat(mgrBase, { model: 'doubao-cli', messages: [{ role: 'user', content: 'KEY_MGMT_SECRET' }] }, h1);
+        assert.equal(chat.status, 200);
+        const chatJson = await chat.json();
+        const callId = chatJson.id;
+
+        const calls = await (await fetch(mgrBase + '/admin/api/calls?keyId=' + c1.record.id, { headers: A })).json();
+        assert.equal(calls.total, 1);
+        const rec = calls.items[0];
+        assert.equal(rec.callId, callId);
+        assert.equal(rec.keyId, c1.record.id);
+        assert.equal(rec.status, 200);
+        assert.ok(rec.ip);
+        assert.ok(rec.ttftMs >= 0);
+        assert.ok(rec.durationMs > 0);
+        assert.ok(rec.engine === 'oneshot' || rec.engine === 'acp');
+        assert.ok(!JSON.stringify(calls).includes('KEY_MGMT_SECRET'));
+
+        const sess = await (await fetch(mgrBase + '/admin/api/sessions/' + c1.record.id + '/' + callId, { headers: A })).json();
+        assert.ok(sess.prompt.includes('KEY_MGMT_SECRET'));
+        assert.ok(sess.response);
+
+        // 停用 → 401，启用 → 200
+        await fetch(mgrBase + '/admin/api/keys/' + c1.record.id, {
+          method: 'PATCH', headers: Object.assign({'content-type':'application/json'}, A),
+          body: JSON.stringify({ enabled: false }),
+        });
+        assert.equal((await fetch(mgrBase + '/v1/models', { headers: h1 })).status, 401);
+        await fetch(mgrBase + '/admin/api/keys/' + c1.record.id, {
+          method: 'PATCH', headers: Object.assign({'content-type':'application/json'}, A),
+          body: JSON.stringify({ enabled: true }),
+        });
+        assert.equal((await fetch(mgrBase + '/v1/models', { headers: h1 })).status, 200);
+
+        // 重置密钥 → 旧 key 失效
+        const r1 = await (await fetch(mgrBase + '/admin/api/keys/' + c1.record.id + '/reset', { method: 'POST', headers: A })).json();
+        assert.notEqual(r1.key, c1.key);
+        assert.equal((await fetch(mgrBase + '/v1/models', { headers: h1 })).status, 401);
+        assert.equal((await fetch(mgrBase + '/v1/models', { headers: { authorization: 'Bearer ' + r1.key } })).status, 200);
+
+        // 最后一个 Key 不允许删除
+        const del = await fetch(mgrBase + '/admin/api/keys/' + c1.record.id, { method: 'DELETE', headers: A });
+        assert.equal(del.status, 400);
+        assert.equal((await del.json()).error.code, 'last_key');
+
+        // 持久化：重启后保留 Key 与统计
+        const statBefore = await (await fetch(mgrBase + '/admin/api/keys', { headers: A })).json();
+        await mgr.keyStore.flush();
+        await mgr.close();
+        const mgr2 = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir });
+        const base2 = await start(mgr2);
+        try {
+          const A2 = await loginAdmin(base2);
+          const k2 = await (await fetch(base2 + '/admin/api/keys', { headers: A2 })).json();
+          assert.equal(k2.keys.length, 1);
+          assert.equal(k2.keys[0].name, '主用 Key');
+          assert.equal(k2.keys[0].stats.requests, statBefore.keys[0].stats.requests);
+          assert.equal(k2.keys[0].sessionPolicy.idleMinutes, 15);
+          assert.equal((await fetch(base2 + '/v1/models', { headers: { authorization: 'Bearer ' + r1.key } })).status, 200);
+        } finally {
+          await mgr2.close();
+        }
+      } finally {
+        try { await mgr.close(); } catch { /* 可能已关闭 */ }
+      }
+    });
+
+    await test('全局设置：常驻上限运行时修改、校验与重启持久化', async () => {
+      const stFile = path.join(TMP_DIR, 'settings-state.json');
+      const seDir = path.join(TMP_DIR, 'settings-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const sApp = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir });
+      const sBase = await start(sApp);
+      try {
+        const A = await loginAdmin(sBase);
+        assert.equal((await fetch(sBase + '/admin/api/settings')).status, 401);
+
+        let r = await (await fetch(sBase + '/admin/api/settings', { headers: A })).json();
+        assert.equal(r.settings.maxResidentSessions, 0);
+
+        r = await (await fetch(sBase + '/admin/api/settings', {
+          method: 'PATCH', headers: Object.assign({ 'content-type': 'application/json' }, A),
+          body: JSON.stringify({ maxResidentSessions: 3 }),
+        })).json();
+        assert.equal(r.settings.maxResidentSessions, 3);
+        assert.equal(r.resident.maxResident, 3);
+
+        const ov = await (await fetch(sBase + '/admin/api/overview', { headers: A })).json();
+        assert.equal(ov.resident.maxResident, 3);
+
+        for (const bad of [-1, 1.5, 65, 'abc', null]) {
+          const res = await fetch(sBase + '/admin/api/settings', {
+            method: 'PATCH', headers: Object.assign({ 'content-type': 'application/json' }, A),
+            body: JSON.stringify({ maxResidentSessions: bad }),
+          });
+          assert.equal(res.status, 400, 'bad value ' + JSON.stringify(bad));
+        }
+        r = await (await fetch(sBase + '/admin/api/settings', { headers: A })).json();
+        assert.equal(r.settings.maxResidentSessions, 3);
+      } finally {
+        await sApp.close();
+      }
+
+      // 重启：配置里仍是 0，但 state.json 里控制台设置的值应优先
+      const sApp2 = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir });
+      const sBase2 = await start(sApp2);
+      try {
+        const A2 = await loginAdmin(sBase2);
+        const r2 = await (await fetch(sBase2 + '/admin/api/settings', { headers: A2 })).json();
+        assert.equal(r2.settings.maxResidentSessions, 3);
+      } finally {
+        await sApp2.close();
+      }
+    });
+
+    await test('常驻上限约束：一直活动的 Key 数量不超过上限，调低上限自动降级多余 Key', async () => {
+      const stFile = path.join(TMP_DIR, 'resident-limit-state.json');
+      const seDir = path.join(TMP_DIR, 'resident-limit-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const rApp = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir, maxResidentSessions: 1 });
+      const rBase = await start(rApp);
+      try {
+        const A = Object.assign({ 'content-type': 'application/json' }, await loginAdmin(rBase));
+        const post = (url, body) => fetch(rBase + url, { method: 'POST', headers: A, body: JSON.stringify(body || {}) });
+        const patch = (url, body) => fetch(rBase + url, { method: 'PATCH', headers: A, body: JSON.stringify(body) });
+        const listKeys = () => fetch(rBase + '/admin/api/keys', { headers: A }).then((r) => r.json()).then((d) => d.keys);
+
+        const k1 = await (await post('/admin/api/keys', { name: 'A', sessionPolicy: { mode: 'always' } })).json();
+        assert.equal(k1.record.sessionPolicy.mode, 'always');
+
+        // 上限 1，第二个一直活动 Key 应被拒
+        const tooMany = await post('/admin/api/keys', { name: 'B', sessionPolicy: { mode: 'always' } });
+        assert.equal(tooMany.status, 400);
+        assert.equal((await tooMany.json()).error.code, 'resident_limit_exceeded');
+
+        // 空闲策略不受限
+        const k3 = await (await post('/admin/api/keys', { name: 'C', sessionPolicy: { mode: 'idle', idleMinutes: 10 } })).json();
+        assert.equal(k3.record.sessionPolicy.mode, 'idle');
+
+        // 把已有 idle Key 改成 always 也要过上限检查
+        const badPatch = await patch('/admin/api/keys/' + k3.record.id, { sessionPolicy: { mode: 'always' } });
+        assert.equal(badPatch.status, 400);
+        assert.equal((await badPatch.json()).error.code, 'resident_limit_exceeded');
+
+        // 只改名字不受影响
+        assert.equal((await patch('/admin/api/keys/' + k3.record.id, { name: 'C2' })).status, 200);
+
+        // 调大到 2 后可以再建一个
+        let sr = await (await patch('/admin/api/settings', { maxResidentSessions: 2 })).json();
+        assert.equal(sr.demotedKeys.length, 0);
+        const k2 = await (await post('/admin/api/keys', { name: 'B2', sessionPolicy: { mode: 'always' } })).json();
+        assert.equal(k2.record.sessionPolicy.mode, 'always');
+
+        // 调回 1：超出的 Key 自动改空闲释放，并返回名字
+        sr = await (await patch('/admin/api/settings', { maxResidentSessions: 1 })).json();
+        assert.equal(sr.settings.maxResidentSessions, 1);
+        assert.equal(sr.demotedKeys.length, 1);
+        const keysAfter = await listKeys();
+        assert.equal(keysAfter.filter((k) => k.enabled && k.sessionPolicy.mode === 'always').length, 1);
+
+        // 停用的 always Key 不占名额；启用时占用名额再启用另一个会被拒
+        const alwaysKey = keysAfter.find((k) => k.enabled && k.sessionPolicy.mode === 'always');
+        const otherKey = keysAfter.find((k) => k.id !== alwaysKey.id && k.sessionPolicy.mode === 'idle');
+        await patch('/admin/api/keys/' + alwaysKey.id, { enabled: false });
+        // 停用状态下改回 always 也允许
+        assert.equal((await patch('/admin/api/keys/' + alwaysKey.id, { sessionPolicy: { mode: 'always' } })).status, 200);
+        // 把另一个改成 always（当前 always 的只有停用的那个，允许）
+        assert.equal((await patch('/admin/api/keys/' + otherKey.id, { sessionPolicy: { mode: 'always' } })).status, 200);
+        // 再启用第一个 always 的停用 Key 应超限被拒
+        const reEnable = await patch('/admin/api/keys/' + alwaysKey.id, { enabled: true });
+        assert.equal(reEnable.status, 400);
+        assert.equal((await reEnable.json()).error.code, 'resident_limit_exceeded');
+      } finally {
+        await rApp.close();
+      }
+    });
+  } finally {
+    await app.close();
+  }
+
+  console.log(`\nhttp: ${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exitCode = 1;
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

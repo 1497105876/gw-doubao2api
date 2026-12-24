@@ -1,0 +1,35 @@
+[Unit]
+Description=doubao-api - doubao CLI as OpenAI-compatible API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# ↓ 改成实际部署路径与运行用户（不要用 root：doubao CLI 的权限 = 运行用户权限）
+User=work
+Group=work
+WorkingDirectory=/home/work/doubao-api
+# Node 绝对路径：先 `command -v node` 确认。建议 Node.js 20 / 22 LTS
+ExecStart=/usr/bin/node /home/work/doubao-api/server.js
+
+# 配置文件 / API Key 放独立环境文件（chmod 600），不要写在本文件里（单元文件默认 644，同机用户可读）
+# 创建：sudo install -m 600 -o root -g root /dev/null /etc/doubao-api.env 后按 deploy/doubao-api.env.example 填写
+EnvironmentFile=/etc/doubao-api.env
+
+Restart=on-failure
+RestartSec=5
+# 停止时给够优雅退出时间，并回收 cgroup 内正在运行的 doubao CLI 子进程
+TimeoutStopSec=20
+KillMode=control-group
+
+# 权限与加固
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=false
+# 只放开必须可写的目录：部署目录（data/workdir）+ CLI 的登录态目录
+ReadWritePaths=/home/work/doubao-api /home/work/.local/share/doubao_cli
+
+[Install]
+WantedBy=multi-user.target

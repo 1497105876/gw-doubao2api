@@ -1,0 +1,38 @@
+# dsh 的 provider 补丁示例（可追加到 ~/.dsh/profiles/<profile>/cordis.patch.yml，
+# 或临时用 `dsh --profile headless --patch deploy/dsh-patch.example.yml ...` 叠加）。
+#
+# 使用前：
+#   1. 启动本服务（默认 http://127.0.0.1:8790），确认 config.json 里有模型 id `doubao-cli`；
+#   2. 设置环境变量 DOUBAO_API_KEY=<本服务的 apiKey>（与 apiKeyEnv 对应）；
+#   3. 如果端口 / 模型名不同，改下面的 baseURL 与 models[].id。
+
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      doubaoapi:
+        apiKeyEnv: DOUBAO_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:8790/v1
+        models:
+          - id: doubao-cli
+            name: doubao-cli
+            contextWindow: 128000
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+            compat:
+              supportsDeveloperRole: false
+              supportsReasoningEffort: true
+              thinkingFormat: openai
+
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: doubaoapi
+    model: doubao-cli
