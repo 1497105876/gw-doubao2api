@@ -26,7 +26,7 @@
     "// extraArgs": "追加给 doubao CLI 的固定参数（用于适配不同版本），如 []",
     "extraArgs": [],
 
-    "// 资源控制": "单次 CLI 调用超时（毫秒）、最大并发数与排队上限（超出返回 429）",
+    "// 资源控制": "单次 CLI 调用超时（毫秒）、排队上限（超出返回 429）；maxConcurrent 仅在 maxProcesses=0 关闭热进程池时生效，池启用时并发上限跟随 maxProcesses",
     "timeoutMs": 600000,
     "maxConcurrent": 2,
     "maxQueue": 16,
@@ -57,6 +57,11 @@
     "// recentSize": "内存里保留的最近请求条数（1–1000），用于最近请求列表与耗时柱状图",
     "recentSize": 100
   },
+
+  "// 热进程池": "全局共享 ACP 进程池：maxProcesses(n) 最多进程数（0=关闭，全部走一次性 CLI）；warmProcesses(m) 始终保持待命的空进程数（<=n）；idleTimeoutMinutes(t) 空闲超过多少分钟且待命进程多于 m 时回收多余进程",
+  "maxProcesses": 4,
+  "warmProcesses": 2,
+  "idleTimeoutMinutes": 30,
 
   "// logLevel": "debug | info | warn | error | silent。日志只记录元信息，不记录提示词与 API Key",
   "logLevel": "info"

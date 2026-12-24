@@ -20,10 +20,10 @@
   - 客户端断开 / 超时 / 输出超限都会终止整棵 CLI 进程树
   - 请求体大小、提示词长度上限
 - **隔离**：doubao CLI 固定运行在独立的 `cli.workdir`（`-C`），默认 `--permission-mode ask_always`，权限请求一律拒绝（`cancelled`）
-- **内置控制台**：浏览器打开 `/admin` 用管理密码登录，总览看成功率、token、首 token 延迟与最近调用，Key 管理管密钥和常驻上限，模型页在线勾选/同步 CLI 模型，调用明细支持模糊筛选与分页大小切换；详情弹窗支持 `Esc` / 点击遮罩 / 右上角 `×` 关闭、`←` `→` 或按钮连续翻看上一条/下一条，回复/提示词/思考分标签查看并一键复制
-- **多 Key 管理**：新建/启停/重置密钥/删除，密钥只存 SHA-256 哈希、明文仅创建或重置时显示一次；每个 Key 可单独设「一直活动」或「空闲 N 分钟释放」会话策略
+- **内置控制台**：浏览器打开 `/admin` 用管理密码登录，总览看成功率、token、首 token 延迟、热进程池状态与最近调用，Key 管理管密钥和全局进程池设置（n/m/t），模型页在线勾选/同步 CLI 模型，调用明细支持模糊筛选与分页大小切换；详情弹窗支持 `Esc` / 点击遮罩 / 右上角 `×` 关闭、`←` `→` 或按钮连续翻看上一条/下一条，回复/提示词/思考分标签查看并一键复制
+- **多 Key 管理**：新建/启停/重置密钥/删除，密钥只存 SHA-256 哈希、明文仅创建或重置时显示一次；所有 Key 只负责鉴权与统计，共享同一个全局热进程池，不再绑定单个 Key 的会话策略
 - **动态模型目录**：自动通过 `doubao model list` 获取当前账号可用模型，无需在配置文件里手写带版本号的模型 ID；控制台「模型」页可勾选想暴露的模型或一键全量同步（保存的是稳定模型名，CLI 升级后 ID 变了也会自动跟随）
-- **ACP 常驻进程**：默认复用常驻的 `doubao acp serve`，省掉每次 ~5s 冷启动，支持 `session/set_config_option` 热切 model / effort；全局常驻上限由 `maxResidentSessions` 控制（默认 1），超限的 Key 自动退回一次性 `-p -`
+- **ACP 全局热进程池**：所有 Key 共享一个 `doubao acp serve` 进程池。服务端尽量保持 `warmProcesses` 个预热好的待命空进程，每次请求取用一个空进程、结束后 `/new` 复位归还；全局最多 `maxProcesses` 个进程，池满全忙时 FIFO 排队（受 `cli.maxQueue` 限制，超出返回 `429`），空闲超过 `idleTimeoutMinutes` 且待命进程多于 `warmProcesses` 时回收多余进程。model / effort 与进程当前会话一致时跳过 `set_config_option`，不一致才热切
 - **零依赖**：只用 Node.js 标准库（Node ≥ 18），`npm install` 都不需要
 - **可观测**：JSON Lines 日志只记录元信息（模型、耗时、finish reason、错误），不记录提示词与 Key；详细调用明细与正文单独落盘，管理端查看
 - **跨平台**：Linux / Windows / macOS 均可；Windows 下自动解析 npm 生成的 `doubao.cmd` shim
@@ -38,9 +38,10 @@ OpenAI 客户端（dsh / Cherry Studio / 任意 SDK）
 doubao-api
    ├─ 鉴权 / 校验 / 并发队列
    ├─ messages → 纯文本对话（只含角色标签与内容，不追加任何提示词）
-   ├─ spawn: doubao -C <workdir> --output-format stream-json --permission-mode ask_always -p -
-   │        （对话文本经 stdin 传入，不经过 shell）
-   └─ stream-json 事件 → 文本 / reasoning → OpenAI JSON 或 SSE
+   ├─ ACP 全局热进程池：取一个预热的 `doubao acp serve` 进程，
+   │  通过 JSON-RPC `session/prompt` 发送对话文本；结束（或失败/取消）后 `session/new` 复位归还
+   │  （maxProcesses=0 时退回一次性 `doubao -p -` 模式）
+   └─ ACP 流式事件 / stream-json 事件 → 文本 / reasoning → OpenAI JSON 或 SSE
 ```
 
 ### 提示词处理
@@ -55,8 +56,8 @@ doubao-api
 
 三个视角：
 
-- **总览**：总请求、成功率、累计 token、平均首 token、平均耗时、常驻会话数、耗时柱状图、模型分布、最近调用简表
-- **Key 管理**：常驻会话上限下拉选择（0–10，立即生效并持久化）；新建 Key、启停、重置密钥、会话策略（一直活动 / 空闲 N 分钟释放）、手动释放常驻会话、删除；列表里密钥一律 `********`，明文只在创建/重置弹窗出现一次。**「一直活动」的 Key 数量不能超过常驻上限**（创建/启用/改策略都校验；上限调小时多余的 Key 自动改为空闲释放）
+- **总览**：总请求、成功率、累计 token、平均首 token、平均耗时、热进程池状态（总进程 / 忙碌 / 待命空进程 / 启动中 / 复位中 / 排队与进程列表）、耗时柱状图、模型分布、最近调用简表
+- **Key 管理**：热进程池全局设置（最大进程数 n、待命空进程 m、空闲超时 t，立即生效并持久化）；新建 Key、启停、重置密钥、删除；列表里密钥一律 `********`，明文只在创建/重置弹窗出现一次。所有 Key 共享全局进程池，不再设置单 Key 会话策略或手动释放进程
 - **调用明细**：按 Key / 状态 / 模型筛选并分页；每条含时间、客户端 IP、首 token 延迟、总用时、排队耗时、输入/输出 token、状态码、错误码、finish_reason、运行方式（常驻 / 一次性）、请求与响应大小；点开一行可看该次调用的提示词与回复正文
 
 落盘位置（默认，可用环境变量覆盖）：
@@ -113,7 +114,7 @@ curl http://127.0.0.1:8790/v1/models \
 | `cli.permissionMode` | `ask_always` | 传给 CLI 的 `--permission-mode`：`ask_always`/`ask_risky`/`always_allow`。本服务是纯模型门面，建议保持最保守的 `ask_always` |
 | `cli.extraArgs` | `[]` | 追加给 CLI 的固定参数（用于适配不同版本） |
 | `cli.timeoutMs` | `600000` | 单次 CLI 调用超时（毫秒，≥ 100） |
-| `cli.maxConcurrent` | `2` | 最大并发 CLI 任务数 |
+| `cli.maxConcurrent` | `2` | 仅当 `maxProcesses=0`（关闭热进程池）时生效的最大并发 CLI 任务数；池启用时并发上限跟随 `maxProcesses` |
 | `cli.maxQueue` | `16` | 最大排队数，超过返回 `429 queue_full` |
 | `cli.maxOutputBytes` | `4194304` | 单次 CLI 标准输出上限（字节），超出即终止 |
 | `models` | `[{id:"doubao-cli", ...}]` | 静态模型映射（始终保留）；`id` 用于客户端 `model` 字段，`cliModel`/`effort` 可逐模型覆盖 CLI 参数。CLI 其他模型可在控制台「模型」页在线勾选或全量同步，无需改此文件 |
@@ -122,7 +123,9 @@ curl http://127.0.0.1:8790/v1/models \
 | `dashboard.enabled` | `true` | 是否启用内置监控看板（`false` 时 `/admin` 与 `/admin/api/stats` 均返回 404） |
 | `dashboard.path` | `/admin` | 看板页面路径，数据接口为 `<path>/api/stats`；不能与 `/v1/*`、`/healthz` 等内置路由冲突 |
 | `dashboard.recentSize` | `100` | 内存里保留的最近请求明细条数（1–1000） |
-| `maxResidentSessions` | `1` | 全局常驻 ACP 进程数上限（0–64，0 = 全部走一次性 CLI）；也可在控制台「总览 → 全局设置」在线调整，立即生效并持久化，重启后优先于本项/环境变量 |
+| `maxProcesses` | `4` | 全局热进程池最多同时存在的 ACP 进程数 n（0–64，0 = 关闭进程池，全部走一次性 CLI）；可在控制台「Key 管理」在线调整，立即生效并持久化，重启后优先于本项/环境变量 |
+| `warmProcesses` | `2` | 尽量保持的待命空进程数 m（0–`maxProcesses`） |
+| `idleTimeoutMinutes` | `30` | 进程空闲超过多少分钟且待命进程多于 m 时回收多余进程（1–10080） |
 | `logLevel` | `info` | `debug` / `info` / `warn` / `error` / `silent` |
 
 ### 环境变量
@@ -142,7 +145,7 @@ curl http://127.0.0.1:8790/v1/models \
 | `DOUBAO_CLI_BIN` / `DOUBAO_CLI_WORKDIR` / `DOUBAO_CLI_MODEL` / `DOUBAO_CLI_EFFORT` / `DOUBAO_CLI_PERMISSION_MODE` | `cli.*` |
 | `DOUBAO_CLI_TIMEOUT_MS` / `DOUBAO_CLI_MAX_CONCURRENT` / `DOUBAO_CLI_MAX_QUEUE` / `DOUBAO_CLI_MAX_OUTPUT_BYTES` | `cli.*` |
 | `DOUBAO_ADMIN_PASSWORD` | 控制台管理密码（未设置则管理 API 不可用） |
-| `DOUBAO_MAX_RESIDENT_SESSIONS` | 全局常驻 ACP 进程上限，默认 `1`（作为初始值；控制台「全局设置」改过的值存在 state.json 里且优先级更高） |
+| `DOUBAO_MAX_PROCESSES` / `DOUBAO_WARM_PROCESSES` / `DOUBAO_IDLE_TIMEOUT_MINUTES` | 热进程池初始设置 n / m / t（控制台改过的值存在 state.json 里且优先级更高） |
 | `DOUBAO_STATE_FILE` / `DOUBAO_SESSIONS_DIR` | Key 与调用明细 / 会话正文落盘路径 |
 | `DOUBAO_MAX_CALL_RECORDS` | 调用明细保留条数，默认 `5000` |
 
@@ -557,21 +560,21 @@ curl -s -X POST https://api.example.com/v1/chat/completions \
 - **usage 是估算值**：doubao CLI 的 `stream-json` 结果不返回 token 用量，本服务按「CJK 字 ≈ 1 token，其他 4 字符 ≈ 1 token」粗估，仅供展示。
 - **仅 OpenAI Chat Completions**：未实现 Anthropic `/v1/messages`、Embeddings、Images 等接口。
 - `temperature`、`max_tokens` 等采样参数会被忽略（无法透传给 CLI）。
-- 并发受 `cli.maxConcurrent` 限制，每个请求都会启动一次 CLI 进程（冷启动耗时取决于机器）。
+- 默认启用全局热进程池，并发上限与最大进程数一致（`maxProcesses`，默认 4）；`maxProcesses=0` 时退回一次性 CLI 模式，并发受 `cli.maxConcurrent` 限制且每个请求都会启动一次 CLI 进程（冷启动耗时取决于机器）。
 - 监控看板是**单进程内存态**的：重启清零、不跨实例聚合；只保留最近 500 个耗时样本、最近 `dashboard.recentSize` 条请求明细，其余为累计计数。
 
 ## 测试
 
 ```bash
 npm test
-# unit: 46 passed, 0 failed
-# http: 34 passed, 0 failed
-# dom: 6 passed, 0 failed
+# unit: 60 passed, 0 failed
+# http: 38 passed, 0 failed
+# dom: 13 passed, 0 failed
 ```
 
-- 测试使用 `tests/fake-doubao.js` 模拟 doubao CLI 的 `stream-json` 事件，**不需要联网，也不需要登录**；
+- 测试使用 `tests/fake-doubao.js` 模拟 doubao CLI 的 `stream-json` 事件与 ACP `serve` 协议，**不需要联网，也不需要登录**；
 - `tests/dom.test.js` 用内置的最小 DOM 树在 Node `vm` 中真实执行控制台脚本，回归前端交互：新建/编辑失败保留表单与输入、原地报错可重试、弹窗打开时暂停自动刷新、重置/删除二次确认、调用明细筛选不被刷新清空等；
-- 覆盖：配置校验（含 dashboard 配置与环境变量）、提示词构建、`<tool_call>` 解析与流式分片、metrics 汇总/环形缓冲/快照、鉴权、并发队列、非流式 / 流式文本、工具调用、`reasoning_content`、错误、超时、429、413、400，以及看板页面、`/admin/api/stats` 鉴权与入账、模型失败/工具调用统计、自定义看板路径与关闭看板。
+- 覆盖：配置校验（含 dashboard 与热进程池 n/m/t 配置、环境变量与旧 state 兼容）、提示词构建、`<tool_call>` 解析与流式分片、metrics 汇总/环形缓冲/快照、鉴权、并发队列、非流式 / 流式文本、工具调用、`reasoning_content`、错误、超时、429、413、400，ACP 热进程池预热/取用复位/排队/取消/model-effort 热切/空闲缩容/崩溃补位/启动失败回退/超时替换，以及看板页面、`/admin/api/*` 鉴权与入账、Key 与进程池设置管理、模型失败/工具调用统计、自定义看板路径与关闭看板。
 
 真机验证（Windows + Node 22 + doubao CLI 2.41.1）：
 
@@ -591,7 +594,7 @@ doubao-api-linux/
 │   ├── models.js           # 动态模型目录（model list 拉取、缓存回退、稳定名称解析）
 │   ├── keystore.js         # Key 管理（SHA-256 哈希、原子写、统计与调用明细）
 │   ├── store.js            # 会话正文单文件落盘（.jsonl）
-│   ├── acp.js              # ACP v1 常驻进程池、空闲释放、模型/effort 热切
+│   ├── acp.js              # ACP v1 全局热进程池：预热待命空进程、请求取用与 /new 复位、n/m/t 调度、模型/effort 热切
 │   ├── limits.js           # 并发限流（FIFO 队列）
 │   ├── cli.js              # 一次性 -p - 模式：参数组装、stream-json 解析、进程树终止
 │   ├── prompt.js           # OpenAI messages → 纯文本对话（不注入任何提示词）

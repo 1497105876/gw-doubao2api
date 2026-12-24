@@ -296,19 +296,25 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
       </div>
     </div>
     <section id="tabOverview"></section>
-    <section id="residentSettingsPanel" class="hidden">
+    <section id="poolSettingsPanel" class="hidden">
       <div class="panel">
-        <h3>常驻会话上限 <span class="sub">改完点保存立即生效，重启后保留</span></h3>
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-          <span>最多同时常驻</span>
-          <select id="setMaxResident" class="form-control" style="width:84px"><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option></select>
-          <span>个</span>
-          <button class="btn primary" id="saveMaxResident">保存</button>
-          <span class="addr" id="setMaxNote" style="font-size:12px"></span>
+        <h3>热进程池全局设置 <span class="sub">改完点保存立即生效，重启后保留</span></h3>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <label style="display:flex;align-items:center;gap:6px">最大进程数 n
+            <input id="setPoolMax" type="number" class="form-control" min="0" max="64" step="1" style="width:76px">
+          </label>
+          <label style="display:flex;align-items:center;gap:6px">待命空进程 m
+            <input id="setPoolWarm" type="number" class="form-control" min="0" max="64" step="1" style="width:76px">
+          </label>
+          <label style="display:flex;align-items:center;gap:6px">空闲超时 t
+            <input id="setPoolIdle" type="number" class="form-control" min="1" max="10080" step="1" style="width:86px"> 分钟
+          </label>
+          <button class="btn primary" id="savePoolSettings">保存</button>
+          <span class="addr" id="poolSetNote" style="font-size:12px"></span>
         </div>
-        <div class="sub" style="margin-top:10px;color:var(--muted);font-size:12px">「一直活动」的 Key 数量不能超过这个上限；想多建几个就先把上限调大。单个常驻进程约占 300MB 内存。</div>
-        <div id="maxSetMsg" style="margin-top:8px;font-size:12.5px;display:none"></div>
-        <div id="maxSetWarn" class="notice warn" style="margin-top:10px;display:none"></div>
+        <div class="sub" style="margin-top:10px;color:var(--muted);font-size:12px">n = 最多同时存在的 ACP 进程数（0 表示关闭进程池，全部走一次性 CLI）；m = 始终保持预热的待命空进程数（≤ n）；t = 空闲超过多少分钟且待命进程多于 m 时回收多余进程。所有 Key 共享同一个进程池，单个进程约占 300MB 内存。</div>
+        <div id="poolSetMsg" style="margin-top:8px;font-size:12.5px;display:none"></div>
+        <div id="poolSetWarn" class="notice warn" style="margin-top:10px;display:none"></div>
       </div>
     </section>
     <section id="tabKeys" class="hidden"></section>
@@ -371,7 +377,6 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
   var currentKeys = [];
   var currentCalls = [];
   var overviewCalls = [];
-  var lastKeyQuota = { maxResident: 1, alwaysCount: 0 };
   try {
     token = sessionStorage.getItem(TOKEN_KEY) || '';
     var savedTab = sessionStorage.getItem(TAB_KEY) || '';
@@ -491,21 +496,26 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
   $('pwd').addEventListener('keydown', function(e){ if(e && e.key==='Enter'){ if(e.preventDefault) e.preventDefault(); triggerClick($('loginBtn')); } });
   $('logoutBtn').onclick = async function(){ try{ await api('/logout',{method:'POST'}); }catch(e){} showLogin(); };
 
-  $('saveMaxResident').onclick = function(){
-    var btn = $('saveMaxResident');
+  $('savePoolSettings').onclick = function(){
+    var btn = $('savePoolSettings');
     if(btn.disabled) return;
-    var v = Number($('setMaxResident').value);
-    var msgBox = $('maxSetMsg');
+    var n = Number($('setPoolMax').value);
+    var m = Number($('setPoolWarm').value);
+    var t = Number($('setPoolIdle').value);
+    var msgBox = $('poolSetMsg');
     function showMsg(text, ok){
       msgBox.textContent = text;
       msgBox.style.color = ok ? 'var(--ok)' : 'var(--err)';
       msgBox.style.display = 'block';
     }
-    if(!Number.isInteger(v) || v < 0 || v > 64){ showMsg('常驻上限超出允许范围', false); return; }
+    if(!Number.isInteger(n) || n < 0 || n > 64){ showMsg('最大进程数 n 必须是 0–64 的整数', false); return; }
+    if(!Number.isInteger(m) || m < 0 || m > 64){ showMsg('待命空进程 m 必须是 0–64 的整数', false); return; }
+    if(m > n){ showMsg('待命空进程 m 不能大于最大进程数 n', false); return; }
+    if(!Number.isInteger(t) || t < 1 || t > 10080){ showMsg('空闲超时 t 必须是 1–10080 分钟的整数', false); return; }
     btn.disabled = true; btn.textContent = '保存中…';
-    api('/settings',{method:'PATCH',body:{ maxResidentSessions: v }}).then(function(r){
-      var msg = '已保存：最多同时常驻 ' + r.resident.maxResident + ' 个';
-      if(r.demotedKeys && r.demotedKeys.length){ msg += '（' + r.demotedKeys.join('、') + ' 已自动改为空闲释放）'; }
+    api('/settings',{method:'PATCH',body:{ pool:{ maxProcesses:n, warmProcesses:m, idleTimeoutMinutes:t } }}).then(function(r){
+      var p = (r.settings && r.settings.pool) || {};
+      var msg = '已保存：最大进程 ' + p.maxProcesses + '，待命空进程 ' + p.warmProcesses + '，空闲超时 ' + p.idleTimeoutMinutes + ' 分钟';
       showMsg(msg, true);
       toast(msg, 'ok');
       refresh(true);
@@ -515,12 +525,14 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
       btn.disabled = false; btn.textContent = '保存';
     });
   };
-  $('setMaxResident').onchange = function(){ $('maxSetMsg').style.display = 'none'; };
+  ['setPoolMax','setPoolWarm','setPoolIdle'].forEach(function(id){
+    $(id).oninput = function(){ $('poolSetMsg').style.display = 'none'; };
+  });
 
   function applyTabUI(){
     toArr(document.querySelectorAll('.nav button')).forEach(function(x){ x.classList.toggle('on', x.dataset.tab === tab); });
     ['overview','keys','models','calls'].forEach(function(t){ $('tab'+t[0].toUpperCase()+t.slice(1)).classList.toggle('hidden', t!==tab); });
-    $('residentSettingsPanel').classList.toggle('hidden', tab!=='keys');
+    $('poolSettingsPanel').classList.toggle('hidden', tab!=='keys');
     $('modelsToolbarPanel').classList.toggle('hidden', tab!=='models');
     $('callsFilterPanel').classList.toggle('hidden', tab!=='calls');
     var titles = { overview:'总览', keys:'Key 管理', models:'模型', calls:'调用明细' };
@@ -705,10 +717,6 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
     return '<span class="tag err"><span class="dot"></span>'+esc(status)+'</span>';
   }
   function engineTag(e){ return e==='acp' ? '<span class="tag ok">常驻</span>' : (e==='oneshot' ? '<span class="tag">一次性</span>' : '<span class="tag">-</span>'); }
-  function policyText(k){
-    var p = k.sessionPolicy || {};
-    return p.mode==='always' ? '一直活动' : ('空闲 '+(p.idleMinutes||30)+' 分钟后释放');
-  }
 
   // ================================================================ 数据刷新
 
@@ -753,7 +761,8 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
     currentKeys = d.keys || [];
     overviewCalls = d.calls || [];
     var m = d.metrics, t = m.totals, tok = m.tokens;
-    $('topMeta').textContent = '运行中 ' + fmtMs(d.uptimeMs) + ' · 常驻会话 ' + d.resident.active + '/' + d.resident.maxResident + ' · 当前并发 ' + d.runtime.active + '/' + d.runtime.maxConcurrent;
+    var pl = d.pool || {};
+    $('topMeta').textContent = '运行中 ' + fmtMs(d.uptimeMs) + ' · 进程池 ' + (pl.busy||0) + ' 忙碌 / ' + (pl.idle||0) + ' 待命 / ' + (pl.total||0) + '/' + (pl.maxProcesses||0) + ' · 当前并发 ' + d.runtime.active + '/' + d.runtime.maxConcurrent;
     renderHtml($('topActions'), '<button class="btn" id="refreshOverview">刷新</button>');
     $('refreshOverview').onclick = function(){ refresh(true); };
 
@@ -765,7 +774,7 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
       ['累计 token', fmtNum(tok.total), '输入 '+fmtNum(tok.prompt)+' · 输出 '+fmtNum(tok.completion), 'token','c-purple'],
       ['平均首 token', fmtMs(avgTtft), '基于成功记录估算', 'ttft','c-warn'],
       ['平均总耗时', fmtMs(m.latency && m.latency.avgMs), 'p50 '+fmtMs(m.latency && m.latency.p50Ms)+' · p95 '+fmtMs(m.latency && m.latency.p95Ms), 'avg',''],
-      ['活跃 Key', d.keys.filter(function(k){return k.enabled;}).length+'/'+d.keys.length, '常驻进程 ' + d.resident.active + ' 个', 'key','c-ok'],
+      ['活跃 Key', d.keys.filter(function(k){return k.enabled;}).length+'/'+d.keys.length, '进程池 ' + (pl.total||0) + '/' + (pl.maxProcesses||0) + '（待命 ' + (pl.idle||0) + '）', 'key','c-ok'],
     ];
     var html = '<div class="cards">'+cards.map(function(c){ return '<div class="card '+c[4]+'"><div class="k"><span>'+esc(c[0])+'</span><span class="ico">'+ICONS[c[3]]+'</span></div><div class="v">'+esc(c[1])+'</div><div class="s">'+esc(c[2])+'</div></div>'; }).join('')+'</div>';
 
@@ -780,6 +789,21 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
       + '<div class="panel"><h3>最近请求耗时 <span class="sub">绿=成功 红=失败，悬停看详情</span></h3><div class="bars">'+(bars||'<div class="empty">暂无请求</div>')+'</div><div class="legend"><span class="ok"><i></i>成功</span><span class="bad"><i></i>失败</span></div></div>'
       + '<div class="panel"><h3>模型分布</h3><div class="tblwrap"><table><thead><tr><th>模型</th><th>请求</th><th>成功 / 失败</th><th>平均耗时</th><th>工具调用</th></tr></thead><tbody>'+(byModel||'<tr><td colspan="5" class="empty">暂无数据</td></tr>')+'</tbody></table></div></div>'
       + '</div>';
+
+    var poolProcs = (pl.processes || []).map(function(p){
+      var stMap = { idle:'待命', busy:'忙碌', starting:'启动中', resetting:'复位中', dead:'已退出' };
+      return '<tr><td class="num">#'+esc(p.id)+'</td><td class="mono">'+esc(p.pid||'-')+'</td><td>'+esc(stMap[p.state]||p.state||'-')+'</td><td class="mono">'+esc(p.model||'默认')+'</td><td class="addr">'+esc(p.effort||'默认')+'</td><td class="addr">'+esc(fmtTime(p.lastUsedAt))+'</td></tr>';
+    }).join('');
+    html += '<div class="panel"><h3>热进程池 <span class="sub">全局共享 · 最多 '+esc(pl.maxProcesses||0)+' 个进程 · 保持 '+esc(pl.warmProcesses||0)+' 个待命 · 空闲 '+esc(pl.idleTimeoutMinutes||0)+' 分钟回收</span></h3>'
+      + '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">'
+      + '<span class="tag">总进程 '+(pl.total||0)+'/'+(pl.maxProcesses||0)+'</span>'
+      + '<span class="tag ok">忙碌 '+(pl.busy||0)+'</span>'
+      + '<span class="tag accent">待命空进程 '+(pl.idle||0)+'/'+(pl.warmProcesses||0)+'</span>'
+      + '<span class="tag">启动中 '+(pl.starting||0)+'</span>'
+      + '<span class="tag">复位中 '+(pl.resetting||0)+'</span>'
+      + '<span class="tag warn">排队 '+(pl.queued||0)+'</span>'
+      + '</div>'
+      + '<div class="tblwrap"><table><thead><tr><th>进程</th><th>PID</th><th>状态</th><th>当前 model</th><th>effort</th><th>最近使用</th></tr></thead><tbody>'+(poolProcs||'<tr><td colspan="6" class="empty">进程池未启用（最大进程数 n=0，请求走一次性 CLI）或进程启动中</td></tr>')+'</tbody></table></div></div>';
 
     var brief = overviewCalls.slice(0,10).map(function(c){
       return '<tr class="row" data-ov-call="'+esc(c.callId)+'" title="点击查看详情"><td class="addr">'+esc(fmtTime(c.ts))+'</td><td>'+esc(c.keyName||c.keyId||'-')+'</td><td class="mono">'+esc(c.model||'-')+'</td><td>'+statusTag(c.status,c.ok)+'</td><td class="num">'+fmtMs(c.ttftMs)+'</td><td class="num">'+fmtMs(c.durationMs)+'</td><td class="num">'+fmtNum((c.promptTokens||0)+(c.completionTokens||0))+'</td><td><span class="link-btn">查看</span></td></tr>';
@@ -810,54 +834,55 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
     if(tab !== 'keys') return;
     currentKeys = d.keys || [];
     keysDirty = false;
-    var residentIds = {};
-    (d.resident.keys||[]).forEach(function(x){ residentIds[x.keyId]=true; });
+    var pl = d.pool || {};
 
-    $('residentSettingsPanel').classList.remove('hidden');
-    var sel = $('setMaxResident');
-    var curMax = String(d.resident.maxResident);
-    if(document.activeElement !== sel){
-      var found = false;
-      var opts = sel.querySelectorAll('option');
-      for(var i=0;i<opts.length;i++){ if(opts[i].value === curMax) found = true; }
-      if(!found){ sel._renderedHtml = null; sel.innerHTML += '<option value="'+esc(curMax)+'">'+esc(curMax)+'</option>'; }
-      sel.value = curMax;
+    $('poolSettingsPanel').classList.remove('hidden');
+    function setIfNotFocused(id, val){
+      var el = $(id);
+      if(el && document.activeElement !== el) el.value = String(val);
     }
-    var alwaysCount = currentKeys.filter(function(k){ return k.enabled && k.sessionPolicy && k.sessionPolicy.mode==='always'; }).length;
-    lastKeyQuota = { maxResident: d.resident.maxResident, alwaysCount: alwaysCount };
-    $('setMaxNote').textContent = '当前常驻 '+d.resident.active+'/'+d.resident.maxResident+' 个进程，其中「一直活动」的 Key 有 '+alwaysCount+' 个';
+    setIfNotFocused('setPoolMax', pl.maxProcesses || 0);
+    setIfNotFocused('setPoolWarm', pl.warmProcesses || 0);
+    setIfNotFocused('setPoolIdle', pl.idleTimeoutMinutes || 30);
 
-    var warnEl = $('maxSetWarn');
-    if(alwaysCount > d.resident.maxResident){
-      warnEl.textContent = '注意：现在「一直活动」的 Key 有 '+alwaysCount+' 个，已经超过上面的上限 '+d.resident.maxResident+' 个。请把多余的 Key 改成「空闲后释放」，或者把上限调高。';
+    $('poolSetNote').textContent = '当前：总进程 ' + (pl.total||0) + '/' + (pl.maxProcesses||0)
+      + ' · 忙碌 ' + (pl.busy||0)
+      + ' · 待命空进程 ' + (pl.idle||0) + '/' + (pl.warmProcesses||0)
+      + ' · 启动中 ' + (pl.starting||0)
+      + ' · 复位中 ' + (pl.resetting||0)
+      + ' · 排队 ' + (pl.queued||0);
+
+    var warnEl = $('poolSetWarn');
+    if((pl.maxProcesses||0) <= 0){
+      warnEl.textContent = '当前已关闭热进程池（最大进程数 n=0），所有请求都会走一次性 CLI，无法预热待命进程。';
+      warnEl.style.display = 'block';
+    }else if((pl.queued||0) > 0){
+      warnEl.textContent = '当前有 ' + pl.queued + ' 个请求正在排队等待空闲进程（最大进程数 n=' + pl.maxProcesses + '）。';
       warnEl.style.display = 'block';
     }else{
       warnEl.style.display = 'none';
     }
 
-    $('topMeta').textContent = '共 '+d.keys.length+' 个 Key · 常驻进程 '+d.resident.active+'/'+d.resident.maxResident+' 个';
+    $('topMeta').textContent = '共 '+d.keys.length+' 个 Key · 进程池 '+ (pl.total||0) +'/'+ (pl.maxProcesses||0) + '（待命 ' + (pl.idle||0) + '）';
     renderHtml($('topActions'), '<button class="btn primary" id="newKeyBtn">+ 新建 Key</button>');
     $('newKeyBtn').onclick = showNewKeyModal;
 
     var rows = currentKeys.map(function(k){
       var total = k.stats.promptTokens + k.stats.completionTokens;
-      var isRes = !!residentIds[k.id];
       return '<tr>'
         + '<td><div class="key-name">'+esc(k.name)+'</div><div class="addr mono">'+esc(k.id)+'</div></td>'
         + '<td><span class="tag '+(k.enabled?'ok':'err')+'"><span class="dot"></span>'+(k.enabled?'启用':'停用')+'</span></td>'
-        + '<td>'+esc(policyText(k))+(isRes?' <span class="tag accent">常驻中</span>':'')+'</td>'
         + '<td class="num">'+fmtNum(k.stats.requests)+' <span class="addr">('+fmtNum(k.stats.ok)+' / '+fmtNum(k.stats.failed)+')</span></td>'
         + '<td class="num">'+fmtNum(total)+'</td>'
         + '<td class="num">'+fmtMs(k.stats.avgTtftMs)+' / '+fmtMs(k.stats.avgMs)+'</td>'
         + '<td class="addr">'+esc(fmtTime(k.lastUsedAt))+'</td>'
         + '<td><div class="row-actions">'
           + '<button class="btn sm" data-act="edit" data-id="'+esc(k.id)+'">编辑</button>'
-          + '<button class="btn sm" data-act="release" data-id="'+esc(k.id)+'"'+(isRes?'':' disabled title="该 Key 当前没有常驻进程"')+'>释放</button>'
           + '<button class="btn sm" data-act="reset" data-id="'+esc(k.id)+'">重置</button>'
           + '<button class="btn sm danger" data-act="del" data-id="'+esc(k.id)+'">删除</button>'
         + '</div></td></tr>';
     }).join('');
-    renderHtml($('tabKeys'), '<div class="panel"><div class="panel-head"><h3 style="margin:0">API Key 列表 <span class="sub">密钥只在创建和重置时显示一次，请当时保存好</span></h3><span class="sub addr" style="font-size:11.5px">「释放」= 立即结束后台常驻的 CLI 进程释放内存</span></div><div class="tblwrap"><table><thead><tr><th>名称</th><th>状态</th><th>会话策略</th><th>请求 (成功/失败)</th><th>token</th><th>首字 / 平均耗时</th><th>最近使用</th><th>操作</th></tr></thead><tbody>'+(rows||'<tr><td colspan="8" class="empty">暂无 Key，点击右上角「+ 新建 Key」创建</td></tr>')+'</tbody></table></div>'
+    renderHtml($('tabKeys'), '<div class="panel"><div class="panel-head"><h3 style="margin:0">API Key 列表 <span class="sub">密钥只在创建和重置时显示一次，请当时保存好</span></h3><span class="sub addr" style="font-size:11.5px">所有 Key 共享全局热进程池，不再绑定单个进程</span></div><div class="tblwrap"><table><thead><tr><th>名称</th><th>状态</th><th>请求 (成功/失败)</th><th>token</th><th>首字 / 平均耗时</th><th>最近使用</th><th>操作</th></tr></thead><tbody>'+(rows||'<tr><td colspan="7" class="empty">暂无 Key，点击右上角「+ 新建 Key」创建</td></tr>')+'</tbody></table></div>'
       + '<div class="notice warn" style="margin-top:16px">所有 Key 共用同一个豆包账号，账号的对话历史可能互相影响（这是豆包 CLI 的限制）。建议一个 Key 固定只在一个地方使用。</div></div>');
 
     toArr(document.querySelectorAll('[data-act]')).forEach(function(b){
@@ -871,12 +896,6 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
           confirmDialog('重置密钥 · ' + k.name, '重置后旧密钥立即失效，正在用旧密钥的地方会马上报错。确定要换一个新的吗？', '确认重置', function(){
             doResetKey(k.id, k.name);
           });
-        }else if(act==='release'){
-          api('/keys/'+id+'/release',{method:'POST'}).then(function(r){
-            if(r && r.released === false) toast('该 Key 当前没有常驻进程，无需释放');
-            else toast('已释放常驻进程', 'ok');
-            refresh(true);
-          }).catch(function(e){ toast('释放失败：' + e.message, 'err'); });
         }else if(act==='del'){
           confirmDialog('删除 Key · ' + k.name, '删除后这个 Key 立即失效，不能再用来调接口。已产生的调用记录和统计会保留。', '确认删除', function(){
             api('/keys/'+id,{method:'DELETE'}).then(function(){
@@ -994,19 +1013,14 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
     function snapshot(){
       return {
         name: $('fName').value,
-        mode: $('fMode').value,
-        idle: $('fIdle').value,
         enabled: $('fEnabled') ? $('fEnabled').value : ''
       };
     }
     modalCtx.formDirtyFn = function(){
       var cur = snapshot();
-      return cur.name !== initial.name || cur.mode !== initial.mode || cur.idle !== initial.idle || cur.enabled !== initial.enabled;
+      return cur.name !== initial.name || cur.enabled !== initial.enabled;
     };
 
-    $('fMode').onchange = function(){ $('fIdleWrap').style.display = $('fMode').value==='idle' ? 'block':'none'; showFormError(''); };
-    $('fIdle').oninput = function(){ showFormError(''); };
-    $('fIdle').onkeydown = function(e){ if(e && e.key==='Enter'){ if(e.preventDefault) e.preventDefault(); triggerClick($('okM')); } };
     $('fName').oninput = function(){ showFormError(''); };
     $('fName').onkeydown = function(e){ if(e && e.key==='Enter'){ if(e.preventDefault) e.preventDefault(); triggerClick($('okM')); } };
     if($('fEnabled')) $('fEnabled').onchange = function(){ showFormError(''); };
@@ -1014,14 +1028,7 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
     $('okM').onclick = function(){
       var btn = $('okM'), cancel = $('cancelM');
       if(btn.disabled) return; // 防连点重复提交
-      var mode = $('fMode').value;
-      var idleVal = Number($('fIdle').value);
-      if(mode === 'idle' && (!Number.isInteger(idleVal) || idleVal < 1 || idleVal > 10080)){
-        showFormError('空闲分钟数请填 1–10080 之间的整数。');
-        return;
-      }
-      var policy = { mode:mode, idleMinutes: (mode === 'idle' && Number.isInteger(idleVal) && idleVal > 0) ? idleVal : 30 };
-      var payload = onSubmit.buildPayload(policy);
+      var payload = onSubmit.buildPayload();
       showFormError('');
       btn.disabled = true; btn.textContent = onSubmit.loadingText;
       cancel.disabled = true;
@@ -1039,12 +1046,9 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
   }
 
   function keyFormBody(){
-    var quotaText = '当前常驻名额：「一直活动」已用 ' + lastKeyQuota.alwaysCount + ' / ' + lastKeyQuota.maxResident + '。';
     return '<div id="formErr" class="notice err" style="display:none;margin-bottom:12px"></div>'
       + '<div class="field"><label>名称（方便自己分辨，可留空自动生成）</label><input id="fName" placeholder="例如：dsh 主用" maxlength="80"></div>'
-      + '<div class="field"><label>会话策略</label><select id="fMode"><option value="always">一直活动（常驻后台，数量不能超过常驻上限）</option><option value="idle">空闲后释放（不占常驻名额，用时再启动）</option></select></div>'
-      + '<div class="field" id="fIdleWrap" style="display:none"><label>空闲多少分钟后释放</label><input id="fIdle" type="number" min="1" max="10080" value="30"></div>'
-      + '<div class="notice info" style="font-size:12px">'+esc(quotaText)+'「一直活动」响应更快（省去约 5–10 秒冷启动），但会一直占用内存。</div>';
+      + '<div class="notice info" style="font-size:12px">Key 只负责鉴权和统计；所有 Key 共享同一个全局热进程池，不再为单个 Key 绑定进程或设置会话策略。</div>';
   }
 
   function keyFormFoot(okLabel){
@@ -1052,8 +1056,6 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
   }
 
   function showNewKeyModal(){
-    var noSlot = lastKeyQuota.alwaysCount >= lastKeyQuota.maxResident;
-    var defMode = noSlot ? 'idle' : 'always';
     openModal({
       title: '新建 Key',
       kind: 'form',
@@ -1061,11 +1063,9 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
       footHtml: keyFormFoot('创建'),
       focusId: 'fName',
       onMount: function(){
-        $('fMode').value = defMode;
-        $('fIdleWrap').style.display = defMode === 'idle' ? 'block' : 'none';
-        bindKeyForm({ name:'', mode:defMode, idle:'30', enabled:'' }, '创建', {
+        bindKeyForm({ name:'', enabled:'' }, '创建', {
           loadingText: '正在创建…', failText: '创建失败，请稍后重试',
-          buildPayload: function(policy){ return { name: $('fName').value, sessionPolicy: policy }; },
+          buildPayload: function(){ return { name: $('fName').value }; },
           send: function(payload){ return api('/keys',{method:'POST',body:payload}); },
           success: function(r){
             showSecretResult('新 Key 已创建', r.key);
@@ -1078,8 +1078,6 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
 
   function showEditKeyModal(k){
     if(!k) return;
-    var initMode = k.sessionPolicy.mode;
-    var initIdle = String(k.sessionPolicy.idleMinutes || 30);
     var initEnabled = k.enabled ? '1' : '0';
     openModal({
       title: '编辑 Key · ' + k.name,
@@ -1089,17 +1087,13 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
       focusId: 'fName',
       onMount: function(){
         $('fName').value = k.name;
-        $('fMode').value = initMode;
-        $('fIdle').value = initIdle;
-        $('fIdleWrap').style.display = initMode==='idle' ? 'block' : 'none';
         $('fEnabled').value = initEnabled;
-        bindKeyForm({ name:k.name, mode:initMode, idle:initIdle, enabled:initEnabled }, '保存', {
+        bindKeyForm({ name:k.name, enabled:initEnabled }, '保存', {
           loadingText: '正在保存…', failText: '保存失败，请稍后重试',
-          buildPayload: function(policy){
+          buildPayload: function(){
             return {
               name: $('fName').value,
-              enabled: $('fEnabled').value==='1',
-              sessionPolicy: { mode:policy.mode, idleMinutes: policy.mode==='idle' ? policy.idleMinutes : (k.sessionPolicy.idleMinutes || 30) }
+              enabled: $('fEnabled').value==='1'
             };
           },
           send: function(payload){ return api('/keys/'+k.id,{method:'PATCH',body:payload}); },

@@ -38,7 +38,9 @@ function makeApp(cliOverrides = {}, limitsOverrides = {}, extra = {}) {
     port: 0,
     apiKeys: [KEY],
     logLevel: 'silent',
-    maxResidentSessions: 0,
+    maxProcesses: 0,
+    warmProcesses: 0,
+    idleTimeoutMinutes: 30,
     stateFile: path.join(TMP_DIR, 'state.json'),
     sessionsDir: path.join(TMP_DIR, 'sessions'),
     adminPassword: ADMIN_PASSWORD,
@@ -614,7 +616,7 @@ async function main() {
     });
 
     // ------------------------------------------------------------ Key 管理与明细
-    await test('Key 管理：新建、明文只显示一次、启停、重置、会话策略、调用明细与 session 正文', async () => {
+    await test('Key 管理：新建、明文只显示一次、启停、重置、调用明细与 session 正文', async () => {
       const stFile = path.join(TMP_DIR, 'mgr-state.json');
       const seDir = path.join(TMP_DIR, 'mgr-sessions');
       fs.rmSync(stFile, { force: true });
@@ -631,8 +633,8 @@ async function main() {
         })).json();
         assert.ok(c1.key && c1.key.length >= 8);
         assert.equal(c1.record.name, '主用 Key');
-        assert.equal(c1.record.sessionPolicy.mode, 'idle');
-        assert.equal(c1.record.sessionPolicy.idleMinutes, 15);
+        assert.equal('sessionPolicy' in c1.record, false, 'sessionPolicy 字段已移除');
+        assert.equal(c1.record.enabled, true);
 
         const keys = await (await fetch(mgrBase + '/admin/api/keys', { headers: A })).json();
         assert.equal(keys.keys.length, 1);
@@ -697,7 +699,7 @@ async function main() {
           assert.equal(k2.keys.length, 1);
           assert.equal(k2.keys[0].name, '主用 Key');
           assert.equal(k2.keys[0].stats.requests, statBefore.keys[0].stats.requests);
-          assert.equal(k2.keys[0].sessionPolicy.idleMinutes, 15);
+          assert.equal('sessionPolicy' in k2.keys[0], false, '重启后也不带旧会话策略字段');
           assert.equal((await fetch(base2 + '/v1/models', { headers: { authorization: 'Bearer ' + r1.key } })).status, 200);
         } finally {
           await mgr2.close();
@@ -707,7 +709,7 @@ async function main() {
       }
     });
 
-    await test('全局设置：常驻上限运行时修改、校验与重启持久化', async () => {
+    await test('全局设置：热进程池 n/m/t 运行时修改、校验、立即生效与重启持久化', async () => {
       const stFile = path.join(TMP_DIR, 'settings-state.json');
       const seDir = path.join(TMP_DIR, 'settings-sessions');
       fs.rmSync(stFile, { force: true });
@@ -715,107 +717,262 @@ async function main() {
       const sApp = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir });
       const sBase = await start(sApp);
       try {
-        const A = await loginAdmin(sBase);
+        const A = Object.assign({ 'content-type': 'application/json' }, await loginAdmin(sBase));
         assert.equal((await fetch(sBase + '/admin/api/settings')).status, 401);
 
         let r = await (await fetch(sBase + '/admin/api/settings', { headers: A })).json();
-        assert.equal(r.settings.maxResidentSessions, 0);
+        assert.deepEqual(r.settings.pool, { maxProcesses: 0, warmProcesses: 0, idleTimeoutMinutes: 30 });
+        assert.equal(r.pool.maxProcesses, 0);
+        assert.equal(r.pool.total, 0);
 
-        r = await (await fetch(sBase + '/admin/api/settings', {
-          method: 'PATCH', headers: Object.assign({ 'content-type': 'application/json' }, A),
-          body: JSON.stringify({ maxResidentSessions: 3 }),
-        })).json();
-        assert.equal(r.settings.maxResidentSessions, 3);
-        assert.equal(r.resident.maxResident, 3);
+        const patch = (body) => fetch(sBase + '/admin/api/settings', {
+          method: 'PATCH', headers: A, body: JSON.stringify(body),
+        });
+        let pr = await patch({ pool: { maxProcesses: 2, warmProcesses: 1, idleTimeoutMinutes: 5 } });
+        assert.equal(pr.status, 200);
+        r = await pr.json();
+        assert.deepEqual(r.settings.pool, { maxProcesses: 2, warmProcesses: 1, idleTimeoutMinutes: 5 });
+        assert.equal(r.pool.maxProcesses, 2);
+        assert.equal(r.pool.warmProcesses, 1);
+        assert.equal(r.pool.idleTimeoutMinutes, 5);
+
+        // 修改后立即按 m=1 预热待命空进程（假 CLI 的 ACP 模式）
+        await waitFor(async () => {
+          const cur = await (await fetch(sBase + '/admin/api/settings', { headers: A })).json();
+          return cur.pool.idle === 1 && cur.pool.total === 1;
+        }, 4000);
+        assert.equal(await waitFor(() => sApp.acpPool.status().idle === 1 && sApp.acpPool.status().total === 1, 3000), true);
 
         const ov = await (await fetch(sBase + '/admin/api/overview', { headers: A })).json();
-        assert.equal(ov.resident.maxResident, 3);
+        assert.equal(ov.pool.maxProcesses, 2);
+        assert.equal(ov.pool.warmProcesses, 1);
+        assert.equal(ov.runtime.pool.maxProcesses, 2);
 
-        for (const bad of [-1, 1.5, 65, 'abc', null]) {
-          const res = await fetch(sBase + '/admin/api/settings', {
-            method: 'PATCH', headers: Object.assign({ 'content-type': 'application/json' }, A),
-            body: JSON.stringify({ maxResidentSessions: bad }),
-          });
+        for (const bad of [
+          { pool: { maxProcesses: -1 } },
+          { pool: { warmProcesses: 3 } },
+          { pool: { idleTimeoutMinutes: 0 } },
+          { pool: { idleTimeoutMinutes: 'abc' } },
+          { pool: { maxProcesses: null } },
+          { pool: null },
+          { pool: [] },
+        ]) {
+          const res = await patch(bad);
           assert.equal(res.status, 400, 'bad value ' + JSON.stringify(bad));
+          assert.equal((await res.json()).error.code, 'invalid_settings');
         }
         r = await (await fetch(sBase + '/admin/api/settings', { headers: A })).json();
-        assert.equal(r.settings.maxResidentSessions, 3);
+        assert.deepEqual(r.settings.pool, { maxProcesses: 2, warmProcesses: 1, idleTimeoutMinutes: 5 });
+
+        // 关闭进程池：空闲进程立即回收
+        pr = await patch({ pool: { maxProcesses: 0, warmProcesses: 0, idleTimeoutMinutes: 10 } });
+        assert.equal(pr.status, 200);
+        r = await pr.json();
+        assert.deepEqual(r.settings.pool, { maxProcesses: 0, warmProcesses: 0, idleTimeoutMinutes: 10 });
+        assert.equal(await waitFor(() => sApp.acpPool.status().total === 0, 3000), true);
+
+        // 再设回 2/1/5 供重启后验证持久化优先于 config 默认值 0/0/30
+        pr = await patch({ pool: { maxProcesses: 2, warmProcesses: 1, idleTimeoutMinutes: 5 } });
+        assert.equal(pr.status, 200);
+        await waitFor(() => sApp.acpPool.status().idle === 1, 3000);
       } finally {
         await sApp.close();
       }
 
-      // 重启：配置里仍是 0，但 state.json 里控制台设置的值应优先
       const sApp2 = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir });
       const sBase2 = await start(sApp2);
       try {
         const A2 = await loginAdmin(sBase2);
         const r2 = await (await fetch(sBase2 + '/admin/api/settings', { headers: A2 })).json();
-        assert.equal(r2.settings.maxResidentSessions, 3);
+        assert.deepEqual(r2.settings.pool, { maxProcesses: 2, warmProcesses: 1, idleTimeoutMinutes: 5 });
+        assert.equal(await waitFor(() => sApp2.acpPool.status().idle === 1, 3000), true);
       } finally {
         await sApp2.close();
       }
     });
 
-    await test('常驻上限约束：一直活动的 Key 数量不超过上限，调低上限自动降级多余 Key', async () => {
-      const stFile = path.join(TMP_DIR, 'resident-limit-state.json');
-      const seDir = path.join(TMP_DIR, 'resident-limit-sessions');
+    await test('Key 管理：不再有单 Key 会话策略与常驻限制，旧字段被忽略', async () => {
+      const stFile = path.join(TMP_DIR, 'key-policy-removed-state.json');
+      const seDir = path.join(TMP_DIR, 'key-policy-removed-sessions');
       fs.rmSync(stFile, { force: true });
       fs.rmSync(seDir, { recursive: true, force: true });
-      const rApp = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir, maxResidentSessions: 1 });
-      const rBase = await start(rApp);
+      const kApp = makeApp({}, {}, { apiKeys: [], stateFile: stFile, sessionsDir: seDir });
+      const kBase = await start(kApp);
       try {
-        const A = Object.assign({ 'content-type': 'application/json' }, await loginAdmin(rBase));
-        const post = (url, body) => fetch(rBase + url, { method: 'POST', headers: A, body: JSON.stringify(body || {}) });
-        const patch = (url, body) => fetch(rBase + url, { method: 'PATCH', headers: A, body: JSON.stringify(body) });
-        const listKeys = () => fetch(rBase + '/admin/api/keys', { headers: A }).then((r) => r.json()).then((d) => d.keys);
+        const A = Object.assign({ 'content-type': 'application/json' }, await loginAdmin(kBase));
+        const postKey = (body) => fetch(kBase + '/admin/api/keys', { method: 'POST', headers: A, body: JSON.stringify(body) });
+        const created = [];
+        for (let i = 0; i < 3; i++) {
+          const res = await postKey({ name: 'Key' + i, sessionPolicy: { mode: 'always' } });
+          assert.equal(res.status, 201, '多个 Key 都可创建，不受旧常驻上限限制');
+          const j = await res.json();
+          assert.equal('sessionPolicy' in j.record, false);
+          created.push(j.record);
+        }
+        const listed = await (await fetch(kBase + '/admin/api/keys', { headers: A })).json();
+        assert.equal(listed.keys.length, 3);
+        assert.ok(listed.keys.every((k) => !('sessionPolicy' in k)));
+        assert.ok(listed.pool && listed.pool.maxProcesses === 0, '/keys 返回当前进程池状态');
 
-        const k1 = await (await post('/admin/api/keys', { name: 'A', sessionPolicy: { mode: 'always' } })).json();
-        assert.equal(k1.record.sessionPolicy.mode, 'always');
+        const patchRes = await fetch(kBase + '/admin/api/keys/' + created[0].id, {
+          method: 'PATCH', headers: A,
+          body: JSON.stringify({ name: '名称改了', sessionPolicy: { mode: 'idle', idleMinutes: 5 } }),
+        });
+        assert.equal(patchRes.status, 200);
+        const pj = await patchRes.json();
+        assert.equal(pj.record.name, '名称改了');
+        assert.equal('sessionPolicy' in pj.record, false);
 
-        // 上限 1，第二个一直活动 Key 应被拒
-        const tooMany = await post('/admin/api/keys', { name: 'B', sessionPolicy: { mode: 'always' } });
-        assert.equal(tooMany.status, 400);
-        assert.equal((await tooMany.json()).error.code, 'resident_limit_exceeded');
+        // 旧的单 Key 释放接口已移除
+        const rel = await fetch(kBase + '/admin/api/keys/' + created[0].id + '/release', { method: 'POST', headers: A });
+        assert.equal(rel.status, 404);
 
-        // 空闲策略不受限
-        const k3 = await (await post('/admin/api/keys', { name: 'C', sessionPolicy: { mode: 'idle', idleMinutes: 10 } })).json();
-        assert.equal(k3.record.sessionPolicy.mode, 'idle');
-
-        // 把已有 idle Key 改成 always 也要过上限检查
-        const badPatch = await patch('/admin/api/keys/' + k3.record.id, { sessionPolicy: { mode: 'always' } });
-        assert.equal(badPatch.status, 400);
-        assert.equal((await badPatch.json()).error.code, 'resident_limit_exceeded');
-
-        // 只改名字不受影响
-        assert.equal((await patch('/admin/api/keys/' + k3.record.id, { name: 'C2' })).status, 200);
-
-        // 调大到 2 后可以再建一个
-        let sr = await (await patch('/admin/api/settings', { maxResidentSessions: 2 })).json();
-        assert.equal(sr.demotedKeys.length, 0);
-        const k2 = await (await post('/admin/api/keys', { name: 'B2', sessionPolicy: { mode: 'always' } })).json();
-        assert.equal(k2.record.sessionPolicy.mode, 'always');
-
-        // 调回 1：超出的 Key 自动改空闲释放，并返回名字
-        sr = await (await patch('/admin/api/settings', { maxResidentSessions: 1 })).json();
-        assert.equal(sr.settings.maxResidentSessions, 1);
-        assert.equal(sr.demotedKeys.length, 1);
-        const keysAfter = await listKeys();
-        assert.equal(keysAfter.filter((k) => k.enabled && k.sessionPolicy.mode === 'always').length, 1);
-
-        // 停用的 always Key 不占名额；启用时占用名额再启用另一个会被拒
-        const alwaysKey = keysAfter.find((k) => k.enabled && k.sessionPolicy.mode === 'always');
-        const otherKey = keysAfter.find((k) => k.id !== alwaysKey.id && k.sessionPolicy.mode === 'idle');
-        await patch('/admin/api/keys/' + alwaysKey.id, { enabled: false });
-        // 停用状态下改回 always 也允许
-        assert.equal((await patch('/admin/api/keys/' + alwaysKey.id, { sessionPolicy: { mode: 'always' } })).status, 200);
-        // 把另一个改成 always（当前 always 的只有停用的那个，允许）
-        assert.equal((await patch('/admin/api/keys/' + otherKey.id, { sessionPolicy: { mode: 'always' } })).status, 200);
-        // 再启用第一个 always 的停用 Key 应超限被拒
-        const reEnable = await patch('/admin/api/keys/' + alwaysKey.id, { enabled: true });
-        assert.equal(reEnable.status, 400);
-        assert.equal((await reEnable.json()).error.code, 'resident_limit_exceeded');
+        const del = await fetch(kBase + '/admin/api/keys/' + created[1].id, { method: 'DELETE', headers: A });
+        assert.equal(del.status, 200);
+        assert.equal((await (await fetch(kBase + '/admin/api/keys', { headers: A })).json()).keys.length, 2);
       } finally {
-        await rApp.close();
+        await kApp.close();
+      }
+    });
+
+    await test('热进程池 HTTP：同 Key 请求并行使用不同进程、后台补足待命、引擎为 acp', async () => {
+      const stFile = path.join(TMP_DIR, 'pool-parallel-state.json');
+      const seDir = path.join(TMP_DIR, 'pool-parallel-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const pApp = makeApp({}, {}, {
+        apiKeys: [KEY], stateFile: stFile, sessionsDir: seDir,
+        maxProcesses: 3, warmProcesses: 2, idleTimeoutMinutes: 30,
+      });
+      const pBase = await start(pApp);
+      try {
+        assert.equal(await waitFor(() => pApp.acpPool.status().idle === 2 && pApp.acpPool.status().total === 2, 4000), true, '启动后预热 2 个待命空进程');
+
+        const t0 = Date.now();
+        const p1 = postChat(pBase, { model: 'doubao-cli', messages: [{ role: 'user', content: 'FAKE_SLOW 并行一' }] });
+        const p2 = postChat(pBase, { model: 'doubao-cli', messages: [{ role: 'user', content: 'FAKE_SLOW 并行二' }] });
+        // 同一个 Key 的两个慢请求应同时占用两个不同进程（旧版同 Key 会串行）
+        assert.equal(await waitFor(() => pApp.acpPool.status().busy === 2, 1500), true, '同 Key 两个请求并行进入两个进程');
+        const [r1, r2] = await Promise.all([p1, p2]);
+        assert.equal(r1.status, 200);
+        assert.equal(r2.status, 200);
+        const j1 = await r1.json();
+        const j2 = await r2.json();
+        assert.ok(j1.choices[0].message.content.includes('并行一'));
+        assert.ok(j2.choices[0].message.content.includes('并行二'));
+        assert.ok(Date.now() - t0 < 2300, '两个 1200ms 的请求并行完成，而不是串行 2400ms');
+
+        await waitFor(() => pApp.acpPool.status().busy === 0 && pApp.acpPool.status().resetting === 0, 3000);
+        const st = pApp.acpPool.status();
+        assert.ok(st.total >= 2, '进程池保留复用进程');
+        const A = await loginAdmin(pBase);
+        const calls = await (await fetch(pBase + '/admin/api/calls', { headers: A })).json();
+        assert.equal(calls.total, 2);
+        assert.ok(calls.items.every((c) => c.engine === 'acp' && c.ok === true));
+      } finally {
+        await pApp.close();
+      }
+      assert.equal(pApp.acpPool.status().total, 0, '关闭服务后进程池清空');
+    });
+
+    await test('热进程池 HTTP：model/effort 热切、切回默认重置、工具调用解析兼容', async () => {
+      const stFile = path.join(TMP_DIR, 'pool-model-state.json');
+      const seDir = path.join(TMP_DIR, 'pool-model-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const pApp = makeApp({}, {}, {
+        apiKeys: [KEY], stateFile: stFile, sessionsDir: seDir,
+        maxProcesses: 1, warmProcesses: 1, idleTimeoutMinutes: 30,
+      });
+      const pBase = await start(pApp);
+      const promptLogs = () => readInvocations().filter((x) => x.method === 'session/prompt');
+      try {
+        assert.equal(await waitFor(() => pApp.acpPool.status().idle === 1, 4000), true);
+        const before = promptLogs().length;
+
+        const toolBody = {
+          model: 'doubao-cli-high',
+          messages: [{ role: 'user', content: 'FAKE_TOOLCALL' }],
+          tools: [{ type: 'function', function: { name: 'create_file', description: '创建文件', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }],
+        };
+        const r1 = await postChat(pBase, toolBody);
+        assert.equal(r1.status, 200);
+        const j1 = await r1.json();
+        assert.equal(j1.choices[0].finish_reason, 'tool_calls');
+        assert.equal(j1.choices[0].message.tool_calls.length, 1);
+        assert.equal(j1.choices[0].message.tool_calls[0].function.name, 'create_file');
+
+        const r2 = await postChat(pBase, { model: 'doubao-cli-high', messages: [{ role: 'user', content: '同模型再问一次' }] });
+        assert.equal(r2.status, 200);
+        const j2 = await r2.json();
+        assert.ok(j2.choices[0].message.content.includes('同模型再问一次'));
+
+        const r3 = await postChat(pBase, { model: 'doubao-cli', messages: [{ role: 'user', content: '切回默认' }] });
+        assert.equal(r3.status, 200);
+        const j3 = await r3.json();
+        assert.ok(j3.choices[0].message.content.includes('切回默认'));
+
+        const logs = promptLogs().slice(before);
+        assert.equal(logs.length, 3, '每次请求都真正发到 ACP 进程');
+        assert.equal(logs[0].effort, 'high');
+        assert.equal(logs[1].effort, 'high');
+        assert.equal(logs[1].model, '');
+        assert.equal(logs[2].effort, '', '切回默认模型/默认 effort 必须使用干净会话');
+        assert.equal(logs[2].model, '');
+      } finally {
+        await pApp.close();
+      }
+    });
+
+    await test('热进程池 HTTP：池满队列上限返回 429 queue_full，进程崩溃后自动补位恢复', async () => {
+      const stFile = path.join(TMP_DIR, 'pool-queue-state.json');
+      const seDir = path.join(TMP_DIR, 'pool-queue-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const qApp = makeApp({ maxQueue: 0 }, {}, {
+        apiKeys: [KEY], stateFile: stFile, sessionsDir: seDir,
+        maxProcesses: 1, warmProcesses: 1, idleTimeoutMinutes: 30,
+      });
+      const qBase = await start(qApp);
+      try {
+        assert.equal(await waitFor(() => qApp.acpPool.status().idle === 1, 4000), true);
+        const first = postChat(qBase, { messages: [{ role: 'user', content: 'FAKE_SLOW 占满唯一进程' }] });
+        assert.equal(await waitFor(() => qApp.acpPool.status().busy === 1, 1500), true);
+        const second = await postChat(qBase, { messages: [{ role: 'user', content: '排队应被拒' }] });
+        assert.equal(second.status, 429);
+        const sj = await second.json();
+        assert.equal(sj.error.code, 'queue_full');
+        const fr = await first;
+        assert.equal(fr.status, 200);
+        assert.ok((await fr.json()).choices[0].message.content.includes('占满唯一进程'));
+      } finally {
+        await qApp.close();
+      }
+
+      const cSt = path.join(TMP_DIR, 'pool-crash-state.json');
+      const cSe = path.join(TMP_DIR, 'pool-crash-sessions');
+      fs.rmSync(cSt, { force: true });
+      fs.rmSync(cSe, { recursive: true, force: true });
+      const cApp = makeApp({}, {}, {
+        apiKeys: [KEY], stateFile: cSt, sessionsDir: cSe,
+        maxProcesses: 1, warmProcesses: 1, idleTimeoutMinutes: 30,
+      });
+      const cBase = await start(cApp);
+      try {
+        assert.equal(await waitFor(() => cApp.acpPool.status().idle === 1, 4000), true);
+        const crashRes = await postChat(cBase, { messages: [{ role: 'user', content: 'FAKE_ACP_CRASH' }] });
+        assert.equal(crashRes.status, 502);
+        const cj = await crashRes.json();
+        assert.equal(cj.error.code, 'cli_error');
+
+        // 崩溃进程被摘除后后台补位，下一个请求正常成功
+        assert.equal(await waitFor(() => cApp.acpPool.status().idle === 1 && cApp.acpPool.status().total === 1, 4000), true, '崩溃后自动补位');
+        const okRes = await postChat(cBase, { messages: [{ role: 'user', content: '崩溃恢复测试' }] });
+        assert.equal(okRes.status, 200);
+        const okJson = await okRes.json();
+        assert.ok(okJson.choices[0].message.content.includes('崩溃恢复测试'));
+      } finally {
+        await cApp.close();
       }
     });
 

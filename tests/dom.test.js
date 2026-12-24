@@ -346,7 +346,9 @@ async function startEnv(opts = {}) {
     port: 0,
     apiKeys: opts.apiKeys || [],
     logLevel: 'silent',
-    maxResidentSessions: opts.maxResidentSessions ?? 1,
+    maxProcesses: opts.maxProcesses ?? 0,
+    warmProcesses: opts.warmProcesses ?? 0,
+    idleTimeoutMinutes: opts.idleTimeoutMinutes ?? 30,
     stateFile,
     sessionsDir,
     adminPassword: ADMIN_PASSWORD,
@@ -371,6 +373,7 @@ async function startEnv(opts = {}) {
   };
   const fetchCalls = [];
   const clipboard = { text: null };
+  const hooks = { failNextKeyCreate: false, failNextKeyPatch: false };
   const win = { scrollY: 0, scrollTo(x, y) { this.scrollY = y; } };
   const sandbox = {
     console: { log() {}, warn() {}, error() {} },
@@ -395,6 +398,16 @@ async function startEnv(opts = {}) {
     fetch: (url, init) => {
       fetchCalls.push({ url, method: (init && init.method) || 'GET' });
       if (fetchCalls.length > 200) { if (fetchCalls.length === 201) console.error('FETCH LOOP at', url, new Error().stack.split('\n').slice(0,6).join(' | ')); throw new Error('fetch storm guard'); }
+      const u = String(url);
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      if (hooks.failNextKeyCreate && method === 'POST' && /\/admin\/api\/keys$/.test(u)) {
+        hooks.failNextKeyCreate = false;
+        return Promise.resolve({ ok: false, status: 500, json: async () => ({ error: { code: 'mock_fail', message: '模拟保存失败' } }) });
+      }
+      if (hooks.failNextKeyPatch && method === 'PATCH' && /\/admin\/api\/keys\/[^/]+$/.test(u)) {
+        hooks.failNextKeyPatch = false;
+        return Promise.resolve({ ok: false, status: 500, json: async () => ({ error: { code: 'mock_fail', message: '模拟保存失败' } }) });
+      }
       return fetch(String(url).startsWith('http') ? url : base + url, init);
     },
   };
@@ -440,7 +453,7 @@ async function startEnv(opts = {}) {
     fs.rmSync(sessionsDir, { recursive: true, force: true });
   }
 
-  return { $, document, base, app, intervalFns, fetchCalls, clipboard, login, clickNav, clickModalButton, apiDirect, adminToken, stop, sleep };
+  return { $, document, base, app, intervalFns, fetchCalls, clipboard, hooks, login, clickNav, clickModalButton, apiDirect, adminToken, stop, sleep };
 }
 
 function actionButtons(env) {
@@ -450,39 +463,35 @@ function actionButtons(env) {
 async function main() {
   // ---------------------------------------------------------------- 新建失败留表单
 
-  await test('新建失败：留在原表单，名称/策略保留、显示原因、按钮恢复；改策略直接重试成功', async () => {
-    const env = await startEnv({ maxResidentSessions: 1 });
+  await test('新建失败：留在原表单，名称保留、显示原因、按钮恢复；重试成功', async () => {
+    const env = await startEnv();
     try {
       const tok = await env.adminToken();
-      await env.apiDirect('POST', '/admin/api/keys', { name: '已占满名额', sessionPolicy: { mode: 'always' } }, tok);
-
       await env.login();
       await env.clickNav('keys');
-      assert.ok(env.$('residentSettingsPanel'), 'Key 管理页有常驻上限面板');
-      assert.ok(!env.$('residentSettingsPanel').classList.contains('hidden'), 'Key 管理页显示常驻设置');
+      assert.ok(env.$('poolSettingsPanel'), 'Key 管理页有热进程池设置面板');
+      assert.ok(!env.$('poolSettingsPanel').classList.contains('hidden'), 'Key 管理页显示进程池设置');
+      assert.ok(env.$('poolSetWarn').textContent.includes('已关闭热进程池'), 'n=0 时提示进程池关闭');
 
+      env.hooks.failNextKeyCreate = true;
       env.$('newKeyBtn').onclick();
       env.$('fName').value = 'win的dsh';
-      env.$('fMode').value = 'always';
       await env.clickModalButton('okM');
 
       // 失败后：表单仍在、内容原封不动、有错误原因、按钮恢复
       assert.ok(env.$('fName'), '失败后表单弹窗不能被关闭或替换');
       assert.equal(env.$('fName').value, 'win的dsh');
-      assert.equal(env.$('fMode').value, 'always');
       assert.equal(env.$('formErr').style.display, 'block');
-      assert.ok(env.$('formErr').textContent.includes('常驻上限'), '显示失败原因');
+      assert.ok(env.$('formErr').textContent.includes('模拟保存失败'), '显示失败原因');
       assert.equal(env.$('okM').disabled, false);
       assert.equal(env.$('okM').textContent, '创建');
       assert.equal(!!env.$('secretText'), false, '失败不能展示成功明文弹窗');
       assert.equal(env.document.getElementById('tabTitle').textContent, 'Key 管理');
 
-      // 用户不关闭弹窗，直接把策略改成空闲后释放再点创建
-      env.$('fMode').value = 'idle';
-      env.$('fMode').onchange();
+      // 修改输入后旧错误提示消失，再点创建重试成功
+      env.$('fName').value = 'win的dsh';
+      env.$('fName').oninput();
       assert.equal(env.$('formErr').style.display, 'none', '修改输入后旧错误提示消失');
-      assert.equal(env.$('fIdleWrap').style.display, 'block', '选择空闲释放后展开分钟数');
-      env.$('fIdle').value = '15';
       await env.clickModalButton('okM');
 
       const secretEl = env.$('secretText');
@@ -500,14 +509,14 @@ async function main() {
 
       const list = await env.apiDirect('GET', '/admin/api/keys', undefined, tok);
       const added = list.json.keys.find((k) => k.name === 'win的dsh');
-      assert.ok(added && added.sessionPolicy.mode === 'idle' && added.sessionPolicy.idleMinutes === 15);
+      assert.ok(added && !('sessionPolicy' in added));
     } finally {
       await env.stop();
     }
   });
 
   await test('自动刷新：弹窗打开时不触发刷新，输入不被打断', async () => {
-    const env = await startEnv({ maxResidentSessions: 1 });
+    const env = await startEnv();
     try {
       await env.login();
       await env.clickNav('keys');
@@ -527,51 +536,49 @@ async function main() {
   });
 
   await test('编辑失败：保留改动与弹窗，修正后原地保存成功', async () => {
-    const env = await startEnv({ maxResidentSessions: 1 });
+    const env = await startEnv();
     try {
       const tok = await env.adminToken();
-      await env.apiDirect('POST', '/admin/api/keys', { name: '常驻的那个', sessionPolicy: { mode: 'always' } }, tok);
-      const c2 = await env.apiDirect('POST', '/admin/api/keys', { name: '改我', sessionPolicy: { mode: 'idle', idleMinutes: 30 } }, tok);
+      const c2 = await env.apiDirect('POST', '/admin/api/keys', { name: '改我' }, tok);
 
       await env.login();
       await env.clickNav('keys');
       const editBtn = actionButtons(env).find((b) => b.dataset.act === 'edit' && b.dataset.id === c2.json.record.id);
       assert.ok(editBtn);
       editBtn.onclick();
+      assert.ok(!env.$('fMode'), '编辑 Key 弹窗不再有会话策略字段');
+      env.hooks.failNextKeyPatch = true;
       env.$('fName').value = '改成新名字';
-      env.$('fMode').value = 'always';
       await env.clickModalButton('okM');
 
       assert.ok(env.$('fName'), '编辑失败弹窗不能关');
       assert.equal(env.$('fName').value, '改成新名字');
-      assert.equal(env.$('fMode').value, 'always');
-      assert.ok(env.$('formErr').textContent.includes('常驻上限'));
+      assert.equal(env.$('formErr').style.display, 'block');
+      assert.ok(env.$('formErr').textContent.includes('模拟保存失败'));
 
-      env.$('fMode').value = 'idle';
-      env.$('fMode').onchange();
-      env.$('fIdle').value = '20';
+      env.$('fName').oninput();
+      assert.equal(env.$('formErr').style.display, 'none');
       await env.clickModalButton('okM');
       assert.equal(env.$('modalHost').children.length, 0, '保存成功后关闭弹窗');
 
       const g = await env.apiDirect('GET', '/admin/api/keys', undefined, tok);
       const updated = g.json.keys.find((k) => k.id === c2.json.record.id);
       assert.equal(updated.name, '改成新名字');
-      assert.equal(updated.sessionPolicy.mode, 'idle');
-      assert.equal(updated.sessionPolicy.idleMinutes, 20);
+      assert.equal('sessionPolicy' in updated, false);
     } finally {
       await env.stop();
     }
   });
 
   await test('重置与删除：先二次确认，确认前旧 Key 仍能调用，确认后才失效', async () => {
-    const env = await startEnv({ maxResidentSessions: 1 });
+    const env = await startEnv();
     try {
       const tok = await env.adminToken();
-      const created = await env.apiDirect('POST', '/admin/api/keys', { name: '重要 Key', sessionPolicy: { mode: 'idle' } }, tok);
+      const created = await env.apiDirect('POST', '/admin/api/keys', { name: '重要 Key' }, tok);
       const plainKey = created.json.key;
       const id = created.json.record.id;
       // 多留一个 Key，避免后端「至少保留一个 Key」保护挡住删除测试
-      await env.apiDirect('POST', '/admin/api/keys', { name: '备用 Key', sessionPolicy: { mode: 'idle' } }, tok);
+      await env.apiDirect('POST', '/admin/api/keys', { name: '备用 Key' }, tok);
       const useKey = async () => (await fetch(env.base + '/v1/models', { headers: { authorization: 'Bearer ' + plainKey } })).status;
 
       await env.login();
@@ -612,10 +619,10 @@ async function main() {
   });
 
   await test('调用明细：直接进去就有 Key 筛选项，自动刷新不清正在输入的模型名', async () => {
-    const env = await startEnv({ maxResidentSessions: 1 });
+    const env = await startEnv();
     try {
       const tok = await env.adminToken();
-      await env.apiDirect('POST', '/admin/api/keys', { name: '筛选项A', sessionPolicy: { mode: 'idle' } }, tok);
+      await env.apiDirect('POST', '/admin/api/keys', { name: '筛选项A' }, tok);
 
       await env.login();
       // 刻意不先去总览/Key 页加载 currentKeys，直接进调用明细
@@ -642,7 +649,7 @@ async function main() {
   });
 
   await test('登录失败保留输入的密码并给出提示，登录按钮防重复点击', async () => {
-    const env = await startEnv({ maxResidentSessions: 1 });
+    const env = await startEnv();
     try {
       env.$('pwd').value = 'wrong-password';
       await env.$('loginBtn').onclick();
@@ -657,7 +664,7 @@ async function main() {
 
   await test('模型页：拉取实时模型、勾选不被自动刷新冲掉、保存即生效、切换全量模式', async () => {
     const KEY = 'dom-model-key-123456';
-    const env = await startEnv({ maxResidentSessions: 0, apiKeys: [KEY] });
+    const env = await startEnv({ apiKeys: [KEY] });
     try {
       const tok = await env.adminToken();
       await env.login();
@@ -725,7 +732,7 @@ async function main() {
 
   await test('调用详情：右上角 × / Esc / 点遮罩 / 底部按钮四种关闭全通，点弹窗内部不误关，默认显示回复标签', async () => {
     const KEY = 'dom-detail-key-123456';
-    const env = await startEnv({ maxResidentSessions: 0, apiKeys: [KEY] });
+    const env = await startEnv({ apiKeys: [KEY] });
     try {
       await seedCalls(env, KEY, ['问题甲aaa', '问题乙bbb']);
       await env.login();
@@ -792,7 +799,7 @@ async function main() {
 
   await test('调用详情：上一条/下一条与方向键连续翻看、到底禁用；关闭/换弹窗后旧异步响应不串写', async () => {
     const KEY = 'dom-nav-key-123456';
-    const env = await startEnv({ maxResidentSessions: 0, apiKeys: [KEY] });
+    const env = await startEnv({ apiKeys: [KEY] });
     try {
       await seedCalls(env, KEY, ['甲111', '乙222', '丙333']);
       await env.login();
@@ -830,16 +837,67 @@ async function main() {
     }
   });
 
-  await test('Key 表单：连点只建一个 Key；未保存按 Esc 二次确认防误丢、× 一下即关；无进程释放按钮禁用', async () => {
-    const env = await startEnv({ maxResidentSessions: 2 });
+  await test('Key 管理页：热进程池全局设置 n/m/t 保存立即生效，非法输入原地报错', async () => {
+    const env = await startEnv();
     try {
       const tok = await env.adminToken();
-      const c1 = await env.apiDirect('POST', '/admin/api/keys', { name: '空闲Key', sessionPolicy: { mode: 'idle' } }, tok);
+      await env.login();
+      await env.clickNav('keys');
+      assert.equal(env.$('setPoolMax').value, '0');
+      assert.equal(env.$('setPoolWarm').value, '0');
+      assert.equal(env.$('setPoolIdle').value, '30');
+
+      // 非法组合：m > n
+      env.$('setPoolMax').value = '1';
+      env.$('setPoolWarm').value = '2';
+      env.$('setPoolIdle').value = '15';
+      env.$('savePoolSettings').onclick();
+      await env.sleep(100);
+      assert.ok(env.$('poolSetMsg').textContent.includes('不能大于'), 'm>n 原地报错');
+      let st = await env.apiDirect('GET', '/admin/api/settings', undefined, tok);
+      assert.deepEqual(st.json.settings.pool, { maxProcesses: 0, warmProcesses: 0, idleTimeoutMinutes: 30 }, '非法值不保存');
+
+      // 修正后保存：立即生效并持久化
+      env.$('setPoolWarm').value = '1';
+      env.$('setPoolWarm').oninput();
+      env.$('savePoolSettings').onclick();
+      await env.sleep(200);
+      assert.ok(env.$('poolSetMsg').textContent.includes('已保存'), '显示保存成功');
+      st = await env.apiDirect('GET', '/admin/api/settings', undefined, tok);
+      assert.deepEqual(st.json.settings.pool, { maxProcesses: 1, warmProcesses: 1, idleTimeoutMinutes: 15 });
+      for (let i = 0; i < 80 && env.app.acpPool.status().idle !== 1; i++) await env.sleep(50);
+      assert.equal(env.app.acpPool.status().idle, 1, '保存后按 m=1 预热待命空进程');
+
+      // 自动刷新后输入框与状态提示同步为服务端值
+      env.$('setPoolMax').blur();
+      for (const fn of env.intervalFns) fn();
+      await env.sleep(200);
+      assert.ok(env.$('poolSetNote').textContent.includes('待命空进程 1/1'), '面板展示当前进程池状态');
+      assert.equal(env.$('poolSetWarn').style.display, 'none');
+
+      // 关闭进程池
+      env.$('setPoolMax').value = '0';
+      env.$('setPoolWarm').value = '0';
+      env.$('setPoolIdle').value = '20';
+      env.$('savePoolSettings').onclick();
+      await env.sleep(200);
+      st = await env.apiDirect('GET', '/admin/api/settings', undefined, tok);
+      assert.deepEqual(st.json.settings.pool, { maxProcesses: 0, warmProcesses: 0, idleTimeoutMinutes: 20 });
+    } finally {
+      await env.stop();
+    }
+  });
+
+  await test('Key 表单：连点只建一个 Key；未保存按 Esc 二次确认防误丢、× 一下即关；不再有进程释放按钮', async () => {
+    const env = await startEnv();
+    try {
+      const tok = await env.adminToken();
+      const c1 = await env.apiDirect('POST', '/admin/api/keys', { name: '普通Key' }, tok);
       await env.login();
       await env.clickNav('keys');
 
       const relBtn = env.document.querySelectorAll('[data-act]').find((b) => b.dataset.act === 'release' && b.dataset.id === c1.json.record.id);
-      assert.ok(relBtn && relBtn.disabled === true, '没有常驻进程的 Key「释放」按钮应禁用');
+      assert.equal(relBtn, undefined, '单 Key 不再有「释放」按钮');
 
       // 未修改表单按一次 Esc 直接关
       env.$('newKeyBtn').onclick();
@@ -863,12 +921,11 @@ async function main() {
       env.$('modalX').onclick();
       assert.equal(env.$('modalHost').children.length, 0, '点 × 立即关闭，无需二次确认');
 
-      // 连点提交只创建一个 Key
+      // 连点提交只创建一个 Key（不再有会话策略字段）
       const beforeKeys = (await env.apiDirect('GET', '/admin/api/keys', undefined, tok)).json.keys.length;
       env.$('newKeyBtn').onclick();
+      assert.ok(!env.$('fMode') && !env.$('fIdle'), '新建表单不再有会话策略字段');
       env.$('fName').value = '防连点Key';
-      env.$('fMode').value = 'idle';
-      env.$('fMode').onchange();
       const p1 = env.$('okM').onclick();
       const p2 = env.$('okM').onclick();
       await Promise.all([p1, p2]);
@@ -891,7 +948,7 @@ async function main() {
   });
 
   await test('模型页：搜索输入框不重建不失焦、全选只作用搜索结果、刷新列表不丢未保存勾选', async () => {
-    const env = await startEnv({ maxResidentSessions: 0 });
+    const env = await startEnv();
     try {
       await env.login();
       env.clickNav('models');
@@ -935,7 +992,7 @@ async function main() {
   });
 
   await test('全局：标签页在后台时暂停自动刷新、可关自动刷新、密码显示开关可用', async () => {
-    const env = await startEnv({ maxResidentSessions: 0 });
+    const env = await startEnv();
     try {
       await env.login();
       await env.sleep(150);

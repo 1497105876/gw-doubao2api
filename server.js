@@ -18,12 +18,12 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { loadConfig } = require('./lib/config');
+const { loadConfig, normalizePoolSettings, POOL_SETTINGS_DEFAULTS } = require('./lib/config');
 const { createLogger } = require('./lib/logger');
 const { extractToken } = require('./lib/auth');
 const { runDoubao, killAll } = require('./lib/cli');
 const { AcpPool } = require('./lib/acp');
-const { KeyStore, normalizePolicy } = require('./lib/keystore');
+const { KeyStore } = require('./lib/keystore');
 const { SessionStore } = require('./lib/store');
 const { buildPrompt } = require('./lib/prompt');
 const { parseAssistantOutput, ToolCallStreamFilter } = require('./lib/toolcalls');
@@ -150,10 +150,22 @@ function createApp(config, opts = {}) {
 	});
 	const sessionStore = opts.sessionStore || new SessionStore({ dir: cfg.sessionsDir });
 	const savedSettings = typeof keyStore.getSettings === 'function' ? keyStore.getSettings() : {};
+	const initialPool = normalizePoolSettings(savedSettings.pool, {
+		maxProcesses: cfg.maxProcesses,
+		warmProcesses: cfg.warmProcesses,
+		idleTimeoutMinutes: cfg.idleTimeoutMinutes,
+	}) || {
+		maxProcesses: cfg.maxProcesses,
+		warmProcesses: cfg.warmProcesses,
+		idleTimeoutMinutes: cfg.idleTimeoutMinutes,
+	};
 	const acpPool = opts.acpPool || new AcpPool({
 		cliBin: cfg.cli.bin,
 		workdirRoot: cfg.cli.workdir,
-		maxResident: Number.isInteger(savedSettings.maxResidentSessions) ? savedSettings.maxResidentSessions : cfg.maxResidentSessions,
+		maxProcesses: initialPool.maxProcesses,
+		warmProcesses: initialPool.warmProcesses,
+		idleTimeoutMinutes: initialPool.idleTimeoutMinutes,
+		maxQueue: cfg.cli.maxQueue,
 		defaultModel: cfg.cli.model || '',
 		defaultEffort: cfg.cli.effort || '',
 		permissionMode: cfg.cli.permissionMode,
@@ -161,6 +173,23 @@ function createApp(config, opts = {}) {
 		log,
 		fallback: (o) => runDoubao(o),
 	});
+
+	/** 热进程池启用时，并发上限跟随最大进程数 n；n=0（关闭进程池）时回退 cli.maxConcurrent */
+	function syncLimiterCapacity() {
+		const maxProcesses = Number(acpPool && acpPool.maxProcesses) || 0;
+		const cap = maxProcesses > 0 ? maxProcesses : cfg.cli.maxConcurrent;
+		if (typeof limiter.setMaxConcurrent === 'function') limiter.setMaxConcurrent(cap);
+		else limiter.maxConcurrent = Math.max(1, cap);
+	}
+	function getPoolSettings() {
+		return {
+			maxProcesses: acpPool.maxProcesses,
+			warmProcesses: acpPool.warmProcesses,
+			idleTimeoutMinutes: acpPool.idleTimeoutMinutes,
+		};
+	}
+	syncLimiterCapacity();
+	if (typeof acpPool.start === 'function') acpPool.start();
 
 	const adminTokens = new Set();
 	const modelCatalog = opts.modelCatalog || new ModelCatalog({
@@ -404,8 +433,6 @@ function createApp(config, opts = {}) {
 				prompt: built.prompt,
 				cliCfg: cfg.cli,
 				modelCfg: model,
-				keyId: key.id,
-				sessionPolicy: key.sessionPolicy,
 				signal: ac.signal,
 			};
 
@@ -550,13 +577,15 @@ function createApp(config, opts = {}) {
 					return;
 				}
 				if (!result.ok) {
-					const status = result.code === 'timeout' ? 504 : 502;
+					let status = result.code === 'timeout' ? 504 : 502;
+					if (result.code === 'queue_full') status = 429;
 					finalizeCall(entry, key, {
 						ok: false, status, error: result.code || 'cli_error', finish: 'error',
 					});
 					log.warn('chat_failed', { id, keyId: key.id, model: model.id, stream: false, code: result.code, message: result.message });
 					finished = true;
-					return sendError(res, status, result.code || 'cli_error', result.message, 'server_error');
+					const errType = result.code === 'queue_full' ? 'rate_limit_error' : 'server_error';
+					return sendError(res, status, result.code || 'cli_error', result.message, errType);
 				}
 
 				const parsed = parseAssistantOutput(result.text, { hasTools });
@@ -597,13 +626,6 @@ function createApp(config, opts = {}) {
 
 	// ---- 管理 API ----
 
-	/** 「一直活动」的 Key 数量不能超过常驻上限，保证策略与实际常驻行为一致 */
-	function residentLimitMessage() {
-		const max = acpPool.maxResident;
-		const cur = keyStore.countAlways();
-		return `常驻上限是 ${max}，最多只能有 ${max} 个「一直活动」的 Key（当前已有 ${cur} 个）。请把会话策略改为「空闲后释放」，或先在 Key 管理页调高常驻上限。`;
-	}
-
 	async function handleAdminApi(req, res, pathname, url) {
 		const base = dash.path + '/api';
 		const rest = pathname.slice(base.length); // '/login', '/keys', '/keys/k_xxx/reset' ...
@@ -640,8 +662,8 @@ function createApp(config, opts = {}) {
 		if (rest === '/settings') {
 			if (req.method === 'GET') {
 				return sendJson(res, 200, {
-					settings: { maxResidentSessions: acpPool.maxResident },
-					resident: acpPool.status(),
+					settings: { pool: getPoolSettings() },
+					pool: acpPool.status(),
 				});
 			}
 			if (req.method === 'PATCH' || req.method === 'POST') {
@@ -651,25 +673,33 @@ function createApp(config, opts = {}) {
 				if (!body || typeof body !== 'object' || Array.isArray(body)) {
 					return sendError(res, 400, 'invalid_settings', '请求体必须是 JSON 对象');
 				}
-				if (body.maxResidentSessions !== undefined) {
-					const raw = body.maxResidentSessions;
-					const n = typeof raw === 'number' ? raw : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN);
-					if (!Number.isInteger(n) || n < 0 || n > 64) {
-						return sendError(res, 400, 'invalid_settings', 'maxResidentSessions 必须是 0–64 的整数');
-					}
-					const saved = keyStore.setSettings({ maxResidentSessions: n });
-					if (!saved) return sendError(res, 400, 'invalid_settings', '设置保存失败');
-					const demoted = typeof keyStore.demoteExcessAlways === 'function' ? keyStore.demoteExcessAlways(n) : [];
-					acpPool.setMaxResident(n);
-					return sendJson(res, 200, {
-						settings: { maxResidentSessions: acpPool.maxResident },
-						resident: acpPool.status(),
-						demotedKeys: demoted,
-					});
+				const patch = body.pool !== undefined ? body.pool : body;
+				if (patch !== undefined && (patch === null || typeof patch !== 'object' || Array.isArray(patch))) {
+					return sendError(res, 400, 'invalid_settings', 'pool 必须是 JSON 对象');
 				}
+				const current = getPoolSettings();
+				const src = patch || {};
+				const nextRaw = {
+					maxProcesses: src.maxProcesses !== undefined ? src.maxProcesses : current.maxProcesses,
+					warmProcesses: src.warmProcesses !== undefined ? src.warmProcesses : current.warmProcesses,
+					idleTimeoutMinutes: src.idleTimeoutMinutes !== undefined ? src.idleTimeoutMinutes : current.idleTimeoutMinutes,
+				};
+				const next = normalizePoolSettings(nextRaw, current);
+				if (!next) {
+					return sendError(res, 400, 'invalid_settings', '进程池设置非法：maxProcesses 0–64，warmProcesses 0–maxProcesses，idleTimeoutMinutes 1–10080');
+				}
+				try {
+					const saved = keyStore.setSettings({ pool: next });
+					if (!saved) return sendError(res, 400, 'invalid_settings', '设置保存失败');
+				} catch (e) {
+					return sendError(res, 500, 'settings_save_failed', `设置保存失败：${e.message}`);
+				}
+				const applied = typeof acpPool.configure === 'function' ? acpPool.configure(next) : next;
+				if (!applied) return sendError(res, 400, 'invalid_settings', '进程池设置应用失败');
+				syncLimiterCapacity();
 				return sendJson(res, 200, {
-					settings: { maxResidentSessions: acpPool.maxResident },
-					resident: acpPool.status(),
+					settings: { pool: getPoolSettings() },
+					pool: acpPool.status(),
 				});
 			}
 			return sendError(res, 405, 'method_not_allowed', '只支持 GET / PATCH');
@@ -725,7 +755,7 @@ function createApp(config, opts = {}) {
 				metrics: metrics.snapshot(),
 				keys: keyStore.list(),
 				calls: keyStore.listCalls({ limit: 20 }).items,
-				resident: acpPool.status(),
+				pool: acpPool.status(),
 				limits: {
 					cliAccountScope: true,
 					note: '所有 Key 共用同一个豆包账号，账号的对话历史可能互相影响（这是豆包 CLI 的限制）。建议一个 Key 固定只在一个地方使用。',
@@ -734,18 +764,14 @@ function createApp(config, opts = {}) {
 		}
 
 		if (rest === '/keys' && req.method === 'GET') {
-			return sendJson(res, 200, { keys: keyStore.list(), resident: acpPool.status() });
+			return sendJson(res, 200, { keys: keyStore.list(), pool: acpPool.status() });
 		}
 
 		if (rest === '/keys' && req.method === 'POST') {
 			let body;
 			try { body = await readJsonBody(req, 32768); }
 			catch (e) { return sendError(res, e.httpStatus || 400, e.code || 'invalid_json', e.message); }
-			const policy = normalizePolicy(body && body.sessionPolicy);
-			if (policy.mode === 'always' && keyStore.countAlways() >= acpPool.maxResident) {
-				return sendError(res, 400, 'resident_limit_exceeded', residentLimitMessage());
-			}
-			const created = keyStore.create({ name: body && body.name, sessionPolicy: policy });
+			const created = keyStore.create({ name: body && body.name });
 			return sendJson(res, 201, created);
 		}
 
@@ -753,14 +779,7 @@ function createApp(config, opts = {}) {
 		if (m && req.method === 'POST') {
 			const r = keyStore.reset(m[1]);
 			if (!r) return sendError(res, 404, 'key_not_found', 'Key 不存在');
-			acpPool.release(m[1]);
 			return sendJson(res, 200, r);
-		}
-
-		m = rest.match(/^\/keys\/([A-Za-z0-9_-]+)\/release$/);
-		if (m && req.method === 'POST') {
-			const ok = acpPool.release(m[1]);
-			return sendJson(res, 200, { released: ok, resident: acpPool.status() });
 		}
 
 		m = rest.match(/^\/keys\/([A-Za-z0-9_-]+)$/);
@@ -771,23 +790,13 @@ function createApp(config, opts = {}) {
 				catch (e) { return sendError(res, e.httpStatus || 400, e.code || 'invalid_json', e.message); }
 				const cur = keyStore.get(m[1]);
 				if (!cur) return sendError(res, 404, 'key_not_found', 'Key 不存在');
-				const rawEnabled = body && body.enabled;
-				const nextEnabled = rawEnabled === undefined
-					? cur.enabled
-					: (rawEnabled === true || rawEnabled === 'true' || rawEnabled === 1 || rawEnabled === '1');
-				const nextPolicy = body && body.sessionPolicy !== undefined ? normalizePolicy(body.sessionPolicy) : cur.sessionPolicy;
-				if (nextEnabled && nextPolicy.mode === 'always' && keyStore.countAlways(m[1]) >= acpPool.maxResident) {
-					return sendError(res, 400, 'resident_limit_exceeded', residentLimitMessage());
-				}
 				const updated = keyStore.update(m[1], body || {});
 				if (!updated) return sendError(res, 404, 'key_not_found', 'Key 不存在');
-				if (updated.enabled === false || (body && body.sessionPolicy)) acpPool.release(m[1]);
-				return sendJson(res, 200, { record: updated, resident: acpPool.status() });
+				return sendJson(res, 200, { record: updated });
 			}
 			if (req.method === 'DELETE') {
 				if (keyStore.list().length <= 1) return sendError(res, 400, 'last_key', '至少保留一个 Key');
 				if (!keyStore.remove(m[1])) return sendError(res, 404, 'key_not_found', 'Key 不存在');
-				acpPool.release(m[1]);
 				return sendJson(res, 200, { ok: true });
 			}
 		}
@@ -838,7 +847,7 @@ function createApp(config, opts = {}) {
 				queued: limiter.queue.length,
 				maxConcurrent: limiter.maxConcurrent,
 				maxQueue: limiter.maxQueue,
-				resident: acpPool.status(),
+				pool: acpPool.status(),
 			},
 		};
 	}
@@ -932,7 +941,9 @@ if (require.main === module) {
 			host: cfg.host, port: cfg.port, models: cfg.models.map((m) => m.id),
 			dashboard: cfg.dashboard.enabled ? cfg.dashboard.path : null,
 			adminAuth: cfg.adminPassword ? 'enabled' : 'disabled',
-			maxResidentSessions: cfg.maxResidentSessions,
+			maxProcesses: app.acpPool.maxProcesses,
+			warmProcesses: app.acpPool.warmProcesses,
+			idleTimeoutMinutes: app.acpPool.idleTimeoutMinutes,
 		});
 		process.stdout.write(`gw-doubao2api ${VERSION} listening on http://${cfg.host}:${cfg.port}\n`);
 		if (cfg.dashboard.enabled) process.stdout.write(`dashboard: http://${cfg.host}:${cfg.port}${cfg.dashboard.path}\n`);
