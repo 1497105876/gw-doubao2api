@@ -22,6 +22,7 @@
 - **隔离**：doubao CLI 固定运行在独立的 `cli.workdir`（`-C`），默认 `--permission-mode ask_always`，提示词明确禁止它调用自己的内置工具
 - **内置控制台**：浏览器打开 `/admin` 用管理密码登录，总览看成功率、token、首 token 延迟与最近调用，Key 管理管密钥和常驻上限，调用明细看 IP、耗时、错误码及每次调用的对话正文
 - **多 Key 管理**：新建/启停/重置密钥/删除，密钥只存 SHA-256 哈希、明文仅创建或重置时显示一次；每个 Key 可单独设「一直活动」或「空闲 N 分钟释放」会话策略
+- **动态模型目录**：自动通过 `doubao model list` 获取当前账号可用模型，无需在配置文件里手写带版本号的模型 ID；控制台「模型」页可勾选想暴露的模型或一键全量同步（保存的是稳定模型名，CLI 升级后 ID 变了也会自动跟随）
 - **ACP 常驻进程**：默认复用常驻的 `doubao acp serve`，省掉每次 ~5s 冷启动，支持 `session/set_config_option` 热切 model / effort；全局常驻上限由 `maxResidentSessions` 控制（默认 1），超限的 Key 自动退回一次性 `-p -`
 - **零依赖**：只用 Node.js 标准库（Node ≥ 18），`npm install` 都不需要
 - **可观测**：JSON Lines 日志只记录元信息（模型、耗时、finish reason、错误），不记录提示词与 Key；详细调用明细与正文单独落盘，管理端查看
@@ -119,7 +120,7 @@ curl http://127.0.0.1:8790/v1/models \
 | `cli.maxConcurrent` | `2` | 最大并发 CLI 任务数 |
 | `cli.maxQueue` | `16` | 最大排队数，超过返回 `429 queue_full` |
 | `cli.maxOutputBytes` | `4194304` | 单次 CLI 标准输出上限（字节），超出即终止 |
-| `models` | `[{id:"doubao-cli", ...}]` | 对外暴露的模型列表；`id` 用于客户端 `model` 字段，`cliModel`/`effort` 可逐模型覆盖 CLI 参数 |
+| `models` | `[{id:"doubao-cli", ...}]` | 静态模型映射（始终保留）；`id` 用于客户端 `model` 字段，`cliModel`/`effort` 可逐模型覆盖 CLI 参数。CLI 其他模型可在控制台「模型」页在线勾选或全量同步，无需改此文件 |
 | `limits.maxBodyBytes` | `1048576` | HTTP 请求体上限（字节），超出返回 `413` |
 | `limits.maxPromptChars` | `240000` | 拼好的提示词最大字符数（CLI 上限 262144 码点），超出返回 `400 prompt_too_large` |
 | `dashboard.enabled` | `true` | 是否启用内置监控看板（`false` 时 `/admin` 与 `/admin/api/stats` 均返回 404） |
@@ -174,17 +175,34 @@ x-api-key: <apiKey>
 
 ### `GET /v1/models`
 
-返回 `models` 里配置的模型（OpenAI 列表格式）：
+返回 `models` 里配置的静态模型，加上控制台「模型」页动态暴露的模型（动态项以**稳定模型名**作为对外 `id`）：
 
 ```json
 {
   "object": "list",
   "data": [
     { "id": "doubao-cli", "object": "model", "created": 1766400000, "owned_by": "doubao-cli" },
-    { "id": "doubao-cli-high", "object": "model", "created": 1766400000, "owned_by": "doubao-cli" }
+    { "id": "doubao-cli-high", "object": "model", "created": 1766400000, "owned_by": "doubao-cli" },
+    { "id": "Kimi K3.2 Flash", "object": "model", "created": 1766400000, "owned_by": "doubao-cli" }
   ]
 }
 ```
+
+**动态模型目录与版本号跟随**：服务通过只读命令 `doubao model list --output-format json` 获取当前账号可用模型（内存缓存 60 秒，拉取失败回退上次成功的缓存，控制台可手动刷新）。豆包 CLI 的模型 `id` 常带版本日期（如 `...-261017`）会随升级变化，而模型显示名 `name`（如 `DeepSeek V4.1 Flash`）稳定——因此控制台勾选和持久化存的是 `name`，每次请求时从最新目录解析出当时的真实 `id` 传给 CLI，客户端配置无需跟着改。
+
+控制台「模型」页提供三种暴露模式（保存到 `data/state.json` 的 `settings.models`，立即生效、重启保留）：
+
+- `selected`（默认）：只对外列出勾选的动态模型（外加 `models` 静态项）。
+- `all`：自动同步 CLI 当前全部可用模型，以后 CLI 出新模型自动出现在 `/v1/models`。
+- `static`：只列 `models` 里的静态配置项，且只接受静态模型调用。
+
+对应的控制台管理接口（需 `x-admin-token`）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/admin/api/models` | 返回 `{ settings, modes, available, updatedAt, stale, error, publicModels }`；加 `?refresh=1` 强制刷新目录 |
+| `PATCH` / `POST` | `/admin/api/models` | 修改 `{ mode: 'selected'\|'all'\|'static', exposed: ['模型名', ...] }`，保存即生效 |
+| `POST` | `/admin/api/models/refresh` | 立即重新从 CLI 拉取模型目录并返回最新状态 |
 
 ### `POST /v1/chat/completions`
 
@@ -192,7 +210,7 @@ x-api-key: <apiKey>
 
 | 字段 | 说明 |
 |---|---|
-| `model` | 必填（不传则用 `models[0]`）。必须在配置的 `models` 里，否则 `404 model_not_found` |
+| `model` | 必填（不传则用 `models[0]`）。可填配置的 `models[].id`；非 `static` 模式下也可填 CLI 模型的**稳定名称**（如 `Kimi K3.2 Flash`）、**当前真实 ID**，或**唯一的小写连字符别名**（如 `kimi-k3.2-flash`）。没勾进 `/v1/models` 列表的模型，只要直接填它的名称/ID 也能调用；无法识别时报 `404 model_not_found` |
 | `messages` | 必填，非空数组。支持 `system` / `developer` / `user` / `assistant`（含 `tool_calls`）/ `tool`（含 `tool_call_id`） |
 | `tools` | 可选，OpenAI `function` 工具定义数组（最多 256 个）。带上后模型可返回 `tool_calls` |
 | `stream` | 可选，`true` 时以 SSE 返回 `chat.completion.chunk`，最后 `data: [DONE]` |
@@ -571,6 +589,7 @@ doubao-api-linux/
 │   ├── config.js           # 配置加载、默认值、环境变量覆盖、校验
 │   ├── logger.js           # JSON Lines 日志
 │   ├── auth.js             # Bearer / x-api-key 提取与哈希比较
+│   ├── models.js           # 动态模型目录（model list 拉取、缓存回退、稳定名称解析）
 │   ├── keystore.js         # Key 管理（SHA-256 哈希、原子写、统计与调用明细）
 │   ├── store.js            # 会话正文单文件落盘（.jsonl）
 │   ├── acp.js              # ACP v1 常驻进程池、空闲释放、模型/effort 热切

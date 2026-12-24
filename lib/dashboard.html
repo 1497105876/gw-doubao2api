@@ -224,6 +224,7 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
     <div class="nav">
       <button data-tab="overview" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>总览</button>
       <button data-tab="keys"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.9 12.1 8.1-8.1 2 2-2 2 1.5 1.5-2.5 2.5-1.5-1.5-2 2"/></svg>Key 管理</button>
+      <button data-tab="models"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>模型</button>
       <button data-tab="calls"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M4 12h16M4 19h10"/></svg>调用明细</button>
     </div>
     <div class="side-foot">
@@ -259,6 +260,7 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
       </div>
     </section>
     <section id="tabKeys" class="hidden"></section>
+    <section id="tabModels" class="hidden"></section>
     <section id="callsFilterPanel" class="hidden">
       <div class="panel">
         <div class="filters" style="margin-bottom:0">
@@ -389,10 +391,10 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
     b.onclick = function(){
       tab = b.dataset.tab;
       document.querySelectorAll('.nav button').forEach(function(x){ x.classList.toggle('on', x===b); });
-      ['overview','keys','calls'].forEach(function(t){ $('tab'+t[0].toUpperCase()+t.slice(1)).classList.toggle('hidden', t!==tab); });
+      ['overview','keys','models','calls'].forEach(function(t){ $('tab'+t[0].toUpperCase()+t.slice(1)).classList.toggle('hidden', t!==tab); });
       $('residentSettingsPanel').classList.toggle('hidden', tab!=='keys');
       $('callsFilterPanel').classList.toggle('hidden', tab!=='calls');
-      var titles = { overview:'总览', keys:'Key 管理', calls:'调用明细' };
+      var titles = { overview:'总览', keys:'Key 管理', models:'模型', calls:'调用明细' };
       $('tabTitle').textContent = titles[tab];
       refresh();
     };
@@ -400,6 +402,169 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
 
   var modalOpen = false;
   var keysDirty = true; // 调用明细页的 Key 筛选下拉需要刷新
+  var modelsDraft = null; // 模型页本地草稿 { mode, exposed }，未保存前不被自动刷新覆盖
+  var modelsDirty = false;
+  var modelsSaving = false;
+  var modelsMsg = null; // { text, ok }
+
+  function markModelsDirty(){
+    modelsDirty = true;
+    modelsMsg = null;
+    var btn = $('saveModels');
+    if(btn) btn.textContent = '保存更改（未保存）';
+  }
+
+  var lastModelsData = null;
+
+  async function renderModels(resetDraft, forceFetch){
+    var d = await api('/models' + (forceFetch ? '?refresh=1' : ''));
+    lastModelsData = d;
+    if(resetDraft || !modelsDraft){
+      modelsDraft = { mode: d.settings.mode, exposed: (d.settings.exposed || []).slice() };
+      modelsDirty = false;
+    }
+    renderModelsDom(d, true);
+  }
+
+  function renderModelsDom(d, skipWhenDirty){
+    if(skipWhenDirty && modelsDirty){
+      // 有未保存改动时自动刷新只更新顶部信息，不重建表格与勾选框
+      $('topMeta').textContent = '模型列表有未保存更改 · 当前对外 '+(d.publicModels||[]).length+' 个';
+      return;
+    }
+
+    var draft = modelsDraft;
+    var exposedSet = {};
+    (draft.exposed || []).forEach(function(n){ exposedSet[n] = true; });
+    var isSelected = draft.mode === 'selected';
+    var canToggle = isSelected;
+
+    function boxChecked(name){
+      if(draft.mode === 'all') return true;
+      if(draft.mode === 'selected') return !!exposedSet[name];
+      return false;
+    }
+
+    var modeOpts = [
+      { v:'selected', t:'只暴露下方勾选的模型' },
+      { v:'all', t:'全部自动同步（CLI 出新模型自动出现）' },
+      { v:'static', t:'只用配置文件里的静态模型' }
+    ].map(function(o){
+      return '<option value="'+o.v+'"'+(draft.mode===o.v?' selected':'')+'>'+o.t+'</option>';
+    }).join('');
+
+    var avail = d.available || [];
+    var rows = avail.map(function(m){
+      var checked = boxChecked(m.name);
+      return '<tr>'
+        + '<td><input type="checkbox" data-mcheck="1" data-mname="'+esc(m.name)+'"'+(checked?' checked':'')+(canToggle?'':' disabled')+' style="width:16px;height:16px;cursor:'+(canToggle?'pointer':'not-allowed')+'"></td>'
+        + '<td><div class="key-name">'+esc(m.name)+(m.isDefault?' <span class="tag accent">默认</span>':'')+'</div></td>'
+        + '<td class="addr mono" style="font-size:12px">'+esc(m.id)+'</td>'
+        + '<td class="addr">'+esc((m.efforts||[]).join(' / ')||'-')+'</td>'
+        + '<td class="addr">'+esc(m.defaultEffort||'-')+'</td></tr>';
+    }).join('');
+
+    var noticeHtml = '';
+    if(d.stale || (d.error && avail.length)){
+      noticeHtml = '<div class="notice warn" style="margin-bottom:14px">最近一次从 CLI 拉取模型列表失败，当前显示的是上次成功的缓存（缓存时间 '+esc(fmtTime(d.updatedAt))+'）：'+esc(d.error||'')+'</div>';
+    }else if(!avail.length){
+      noticeHtml = '<div class="notice warn" style="margin-bottom:14px">暂未获取到 CLI 可用模型'+(d.error?'：'+esc(d.error):'')+'。可点右上角「刷新模型列表」重试；静态模型不受影响。</div>';
+    }
+
+    var msgHtml = '';
+    if(modelsMsg){
+      msgHtml = '<div style="margin-top:10px;font-size:12.5px;color:var(--'+(modelsMsg.ok?'ok':'err')+')">'+esc(modelsMsg.text)+'</div>';
+    }
+
+    var html = ''
+      + '<div class="panel" style="margin-bottom:16px"><h3>模型暴露方式 <span class="sub">保存后立即生效，无需重启服务，重启后保留</span></h3>'
+      + '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">'
+        + '<select id="modelMode" style="padding:7px 10px;background:var(--surface-2);border:1px solid var(--border);border-radius:9px;font-size:13px;outline:none">'+modeOpts+'</select>'
+        + '<button class="btn primary" id="saveModels"'+((modelsSaving)?' disabled':'')+'>'+(modelsSaving?'保存中…':(modelsDirty?'保存更改（未保存）':'保存设置'))+'</button>'
+        + '<button class="btn" id="refreshModels">刷新模型列表</button>'
+      + '</div>'
+      + '<div class="sub" style="margin-top:10px;color:var(--muted);font-size:12px;line-height:1.7">'
+        + '勾选保存的是稳定的<strong>模型名</strong>，不是带版本日期的 ID。以后豆包 CLI 升级、真实 ID 变了（比如日期后缀变了），只要模型名不变，就会自动解析到最新的真实 ID。<br>'
+        + '客户端调用时填「模型名」（如 Kimi K3.2 Flash）、「当前真实 ID」，或者好打的连字符写法（如 kimi-k3.2-flash）都能识别。没勾进列表的模型，只要 CLI 支持，客户端直接填它的名字也能调（「只用静态模型」模式除外）。配置文件里的静态模型始终保留。'
+      + '</div>'+msgHtml+'</div>'
+      + '<div class="panel"><h3>当前可用模型 <span class="sub">来自 doubao model list，共 '+avail.length+' 个 · 上次同步 '+esc(fmtTime(d.updatedAt))+'</span></h3>'
+      + noticeHtml
+      + '<div class="tblwrap"><table><thead><tr><th>暴露</th><th>模型名（稳定）</th><th>当前真实 ID（升级可能变）</th><th>支持的 effort</th><th>默认 effort</th></tr></thead><tbody>'
+      + (rows || '<tr><td colspan="5" class="empty">暂无模型数据</td></tr>')
+      + '</tbody></table></div></div>';
+
+    renderHtml($('tabModels'), html);
+    $('topMeta').textContent = '当前对外暴露 '+(d.publicModels||[]).length+' 个：'+(d.publicModels||[]).join(', ');
+
+    // 同步 DOM 属性并绑定事件（不依赖全局 [data-act]，避免与 Key 列表互相抢事件）
+    var boxes = $('tabModels').querySelectorAll('[data-mcheck]');
+    for(var i=0;i<boxes.length;i++){
+      (function(cb){
+        var name = cb.getAttribute('data-mname');
+        cb.checked = boxChecked(name);
+        cb.disabled = !canToggle;
+        cb.onchange = function(){
+          if(!canToggle) return;
+          var nm = this.getAttribute('data-mname');
+          var arr = draft.exposed.filter(function(x){ return x!==nm; });
+          if(this.checked) arr.push(nm);
+          draft.exposed = arr;
+          markModelsDirty();
+        };
+      })(boxes[i]);
+    }
+    var modeSel = $('modelMode');
+    if(modeSel){
+      modeSel.value = draft.mode;
+      modeSel.onchange = function(){
+        draft.mode = this.value;
+        modelsDirty = true;
+        modelsMsg = null;
+        renderModelsDom(lastModelsData, false); // 用当前草稿重绘以更新勾选框禁用态，不拉接口也不重置草稿
+      };
+    }
+    var saveBtn = $('saveModels');
+    if(saveBtn){
+      saveBtn.onclick = function(){
+        if(modelsSaving) return;
+        modelsSaving = true;
+        modelsMsg = null;
+        saveBtn.disabled = true;
+        saveBtn.textContent = '保存中…';
+        api('/models', { method:'PATCH', body:{ mode: draft.mode, exposed: draft.exposed } }).then(function(r){
+          modelsSaving = false;
+          lastModelsData = r;
+          modelsDraft = { mode: r.settings.mode, exposed: (r.settings.exposed || []).slice() };
+          modelsDirty = false;
+          modelsMsg = { text:'已保存并生效。当前对外模型：'+((r.publicModels||[]).join(', ')||'-'), ok:true };
+          renderModelsDom(r, false);
+          toast('模型设置已保存并生效');
+        }).catch(function(e){
+          modelsSaving = false;
+          modelsMsg = { text:'保存失败：'+(e.message||'请稍后重试'), ok:false };
+          renderModelsDom(lastModelsData, false); // 保留草稿与勾选，显示原因
+        });
+      };
+    }
+    var refBtn = $('refreshModels');
+    if(refBtn){
+      refBtn.onclick = function(){
+        refBtn.disabled = true;
+        refBtn.textContent = '刷新中…';
+        api('/models/refresh', { method:'POST' }).then(function(r){
+          lastModelsData = r;
+          modelsDraft = { mode: r.settings.mode, exposed: (r.settings.exposed || []).slice() };
+          modelsDirty = false;
+          modelsMsg = { text:'模型列表已从 CLI 刷新', ok:true };
+          renderModelsDom(r, false);
+        }).catch(function(e){
+          modelsMsg = { text:'刷新失败：'+(e.message||'请稍后重试'), ok:false };
+          if(lastModelsData) renderModelsDom(lastModelsData, false);
+        });
+      };
+    }
+  }
+
   function closeModal(){ modalOpen = false; $('modalHost').innerHTML = ''; }
   function openModal(html){ modalOpen = true; $('modalHost').innerHTML = '<div class="mask"><div class="modal">'+html+'</div></div>'; }
 
@@ -428,6 +593,7 @@ pre.body{background:var(--surface-2);border:1px solid var(--border);border-radiu
     try{
       if(tab==='overview') await renderOverview();
       else if(tab==='keys') await renderKeys();
+      else if(tab==='models') await renderModels(false, false);
       else await renderCalls();
       $('sideStatus').textContent = '已连接 · ' + new Date().toLocaleTimeString('zh-CN',{hour12:false});
     }catch(e){ if(e.message !== '登录已失效') toast(e.message); }

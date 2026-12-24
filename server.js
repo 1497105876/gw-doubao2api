@@ -30,6 +30,16 @@ const { parseAssistantOutput, ToolCallStreamFilter } = require('./lib/toolcalls'
 const { estimateUsage } = require('./lib/usage');
 const { Limiter } = require('./lib/limits');
 const { Metrics } = require('./lib/metrics');
+const {
+	MODEL_MODES,
+	DEFAULT_MODEL_SETTINGS,
+	fetchCliModels,
+	ModelCatalog,
+	killAllModelFetches,
+	normalizeModelSettings,
+	buildPublicModelIds,
+	matchCatalogModel,
+} = require('./lib/models');
 
 let VERSION = '0.0.0';
 try {
@@ -154,6 +164,46 @@ function createApp(config, opts = {}) {
 	});
 
 	const adminTokens = new Set();
+	const modelCatalog = opts.modelCatalog || new ModelCatalog({
+		fetcher: opts.modelFetcher || (() => fetchCliModels({
+			bin: cfg.cli.bin,
+			cwd: cfg.cli.workdir,
+			timeoutMs: 15000,
+		})),
+		ttlMs: cfg.modelCacheTtlMs || 60000,
+	});
+
+	function getModelSettings() {
+		const s = typeof keyStore.getSettings === 'function' ? keyStore.getSettings().models : null;
+		return normalizeModelSettings(s, DEFAULT_MODEL_SETTINGS, { strict: false }) || DEFAULT_MODEL_SETTINGS;
+	}
+
+	/** 对外 /v1/models 暴露的模型 id 列表：静态配置项 + 按控制台设置勾选的实时模型（以稳定名称作为对外 id） */
+	async function listPublicModelIds() {
+		const ms = getModelSettings();
+		if (ms.mode === 'static') return cfg.models.map((m) => m.id);
+		const r = await modelCatalog.list();
+		return buildPublicModelIds(cfg.models, ms, r.models);
+	}
+
+	/**
+	 * 聊天请求的 model 解析：
+	 * 1. 命中配置文件 models[].id → 用配置的 cliModel / effort；
+	 * 2. 非 static 模式下按实时目录匹配（真实 ID、精确名称、唯一连字符别名）→ 转成当前真实 cliModel.id，
+	 *    这样客户端传稳定名称（如 DeepSeek V4.1 Flash）时，CLI 升级改 ID 也能自动跟随；effort 留空用模型默认强度。
+	 */
+	async function resolveModelConfig(requested) {
+		const req = String(requested || '').trim();
+		if (!req) return cfg.models[0] || null;
+		const staticHit = modelMap.get(req);
+		if (staticHit) return staticHit;
+		const ms = getModelSettings();
+		if (ms.mode === 'static') return null;
+		const r = await modelCatalog.list();
+		const hit = matchCatalogModel(r.models, req);
+		if (!hit) return null;
+		return { id: hit.name, name: hit.name, cliModel: hit.id, effort: '' };
+	}
 
 	let dashboardHtml = '';
 	if (dash.enabled) {
@@ -298,7 +348,7 @@ function createApp(config, opts = {}) {
 				throw httpError(400, 'invalid_tools', 'tools 数量过多（上限 256）');
 			}
 			const requested = typeof body.model === 'string' ? body.model.trim() : '';
-			model = requested ? modelMap.get(requested) : cfg.models[0];
+			model = await resolveModelConfig(requested);
 			if (!model) throw httpError(404, 'model_not_found', `模型不存在：${requested}`);
 			built = buildPrompt(body, { maxPromptChars: cfg.limits.maxPromptChars });
 		} catch (e) {
@@ -626,6 +676,46 @@ function createApp(config, opts = {}) {
 			return sendError(res, 405, 'method_not_allowed', '只支持 GET / PATCH');
 		}
 
+		if (rest === '/models' || rest === '/models/refresh') {
+			const wantRefresh = rest === '/models/refresh' || url.searchParams.get('refresh') === '1';
+			const sendState = async () => {
+				const r = await modelCatalog.list({ force: wantRefresh });
+				const publicIds = await listPublicModelIds();
+				return sendJson(res, 200, {
+					settings: getModelSettings(),
+					modes: MODEL_MODES,
+					available: r.models,
+					updatedAt: r.updatedAt,
+					stale: r.stale,
+					error: r.error,
+					publicModels: publicIds,
+				});
+			};
+			if (req.method === 'GET') return await sendState();
+			if (rest === '/models/refresh' && req.method === 'POST') return await sendState();
+			if (rest === '/models' && (req.method === 'PATCH' || req.method === 'POST')) {
+				let body;
+				try { body = await readJsonBody(req, 32768); }
+				catch (e) { return sendError(res, e.httpStatus || 400, e.code || 'invalid_json', e.message); }
+				if (!body || typeof body !== 'object' || Array.isArray(body)) {
+					return sendError(res, 400, 'invalid_settings', '请求体必须是 JSON 对象');
+				}
+				const patch = {};
+				if (body.mode !== undefined) patch.mode = body.mode;
+				if (body.exposed !== undefined) patch.exposed = body.exposed;
+				const next = normalizeModelSettings(patch, getModelSettings(), { strict: true });
+				if (!next) return sendError(res, 400, 'invalid_model_settings', 'mode 必须是 selected / all / static，exposed 必须是非空字符串数组');
+				try {
+					const saved = keyStore.setSettings({ models: next });
+					if (!saved) return sendError(res, 500, 'settings_save_failed', '设置保存失败');
+				} catch (e) {
+					return sendError(res, 500, 'settings_save_failed', `设置保存失败：${e.message}`);
+				}
+				return await sendState();
+			}
+			return sendError(res, 405, 'method_not_allowed', '只支持 GET / PATCH（刷新用 POST /models/refresh）');
+		}
+
 		if (rest === '/overview' && req.method === 'GET') {
 			return sendJson(res, 200, {
 				time: Date.now(),
@@ -780,9 +870,10 @@ function createApp(config, opts = {}) {
 		if (pathname === '/v1/models') {
 			if (req.method !== 'GET') return sendError(res, 405, 'method_not_allowed', '只支持 GET');
 			if (!authorize(req, res)) return;
+			const ids = await listPublicModelIds();
 			return sendJson(res, 200, {
 				object: 'list',
-				data: cfg.models.map((m) => ({ id: m.id, object: 'model', created: startedAt, owned_by: 'doubao-cli' })),
+				data: ids.map((id) => ({ id, object: 'model', created: startedAt, owned_by: 'doubao-cli' })),
 			});
 		}
 		if (pathname === '/v1/chat/completions') {
@@ -810,6 +901,7 @@ function createApp(config, opts = {}) {
 		try { acpPool.close(); } catch (e) { firstErr = firstErr || e; }
 		try { keyStore.close(); } catch (e) { firstErr = firstErr || e; }
 		try { killAll(); } catch (e) { firstErr = firstErr || e; }
+		try { killAllModelFetches(); } catch (e) { firstErr = firstErr || e; }
 		return new Promise((resolve, reject) => {
 			server.close(() => (firstErr ? reject(firstErr) : resolve()));
 			if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();

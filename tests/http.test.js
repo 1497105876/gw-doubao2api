@@ -818,6 +818,131 @@ async function main() {
         await rApp.close();
       }
     });
+
+    // ------------------------------------------------------------ 动态模型目录
+
+    await test('动态模型：在线勾选暴露、名称解析、CLI 升级换 ID 自动跟随、模式切换与持久化', async () => {
+      const stFile = path.join(TMP_DIR, 'models-state.json');
+      const seDir = path.join(TMP_DIR, 'models-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      delete process.env.FAKE_MODEL_LIST_JSON;
+      delete process.env.FAKE_MODEL_LIST_FAIL;
+
+      const mApp = makeApp({}, {}, { stateFile: stFile, sessionsDir: seDir });
+      const mBase = await start(mApp);
+      const ADMIN = await loginAdmin(mBase);
+      const listPublicIds = async () => {
+        const j = await (await fetch(mBase + '/v1/models', { headers: AUTH })).json();
+        return j.data.map((m) => m.id);
+      };
+      const patchModels = (body) => fetch(mBase + '/admin/api/models', {
+        method: 'PATCH', headers: { ...ADMIN, 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const lastChatArgv = () => {
+        const chats = readInvocations().filter((x) => Array.isArray(x.argv) && x.argv.includes('-p'));
+        return chats[chats.length - 1].argv;
+      };
+
+      try {
+        // 未登录不能读模型管理
+        assert.equal((await fetch(mBase + '/admin/api/models')).status, 401);
+        // 默认仅静态模型（兼容旧行为）
+        assert.deepEqual(await listPublicIds(), ['doubao-cli', 'doubao-cli-high']);
+
+        // 参数校验：非法 mode / 非字符串元素 → 400
+        assert.equal((await patchModels({ mode: 'bad-mode' })).status, 400);
+        assert.equal((await patchModels({ exposed: ['a', 1] })).status, 400);
+
+        // 勾选 Kimi K3.2 Flash、DeepSeek V4.1 Flash、Auto，无需重启立即生效
+        const pr = await patchModels({ mode: 'selected', exposed: ['Kimi K3.2 Flash', 'DeepSeek V4.1 Flash', 'Auto'] });
+        assert.equal(pr.status, 200);
+        const pj = await pr.json();
+        assert.deepEqual(pj.settings.exposed, ['Kimi K3.2 Flash', 'DeepSeek V4.1 Flash', 'Auto']);
+        assert.deepEqual(await listPublicIds(), ['doubao-cli', 'doubao-cli-high', 'Auto', 'DeepSeek V4.1 Flash', 'Kimi K3.2 Flash']);
+
+        // 用稳定名称调用 → CLI 收到当前真实 ID
+        let r = await postChat(mBase, { model: 'DeepSeek V4.1 Flash', messages: [{ role: 'user', content: '测稳定名' }] });
+        assert.equal(r.status, 200);
+        const rj = await r.json();
+        assert.equal(rj.model, 'DeepSeek V4.1 Flash');
+        let argv = lastChatArgv();
+        assert.equal(argv[argv.indexOf('--model') + 1], 'person-deepseek-v4-1-flash-261017');
+
+        // 好打的连字符别名 / 直接传真实 ID / 没勾选但直接传名字 都能调
+        r = await postChat(mBase, { model: 'kimi-k3.2-flash', messages: [{ role: 'user', content: '别名' }] });
+        assert.equal(r.status, 200);
+        assert.equal((await r.json()).model, 'Kimi K3.2 Flash');
+
+        r = await postChat(mBase, { model: 'person-kimi-k3-2-flash', messages: [{ role: 'user', content: '真实ID' }] });
+        assert.equal(r.status, 200);
+        await r.json();
+
+        r = await postChat(mBase, { model: '豆包 2.2 Turbo', messages: [{ role: 'user', content: '未勾选但可用' }] });
+        assert.equal(r.status, 200);
+        await r.json();
+        argv = lastChatArgv();
+        assert.equal(argv[argv.indexOf('--model') + 1], 'seed-2-2-preview');
+
+        // 关键场景：CLI 模型升级，真实 ID 日期后缀从 261017 变成 270101
+        process.env.FAKE_MODEL_LIST_JSON = JSON.stringify([
+          { id: '9', name: 'Auto', is_default: false, efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+          { id: 'seed-2-2-preview', name: '豆包 2.2 Turbo', is_default: false, efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+          { id: 'person-deepseek-v4-1-flash-270101', name: 'DeepSeek V4.1 Flash', is_default: true, efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+          { id: 'person-kimi-k3-2-flash', name: 'Kimi K3.2 Flash', is_default: false, efforts: ['low', 'high', 'max'], default_effort: 'high' },
+        ]);
+        const rr = await (await fetch(mBase + '/admin/api/models/refresh', { method: 'POST', headers: ADMIN })).json();
+        assert.ok(rr.available.some((m) => m.id === 'person-deepseek-v4-1-flash-270101'));
+        // 客户端仍然传同一个稳定名称（而且暴露在 /v1/models 里的 id 也没变），无需改客户端配置
+        assert.ok((await listPublicIds()).includes('DeepSeek V4.1 Flash'));
+        assert.ok(!(await listPublicIds()).includes('person-deepseek-v4-1-flash-270101'));
+        r = await postChat(mBase, { model: 'DeepSeek V4.1 Flash', messages: [{ role: 'user', content: '升级后再测' }] });
+        assert.equal(r.status, 200);
+        await r.json();
+        argv = lastChatArgv();
+        assert.equal(argv[argv.indexOf('--model') + 1], 'person-deepseek-v4-1-flash-270101');
+        delete process.env.FAKE_MODEL_LIST_JSON;
+
+        // 拉取失败时回退缓存，动态模型依然可用
+        process.env.FAKE_MODEL_LIST_FAIL = '1';
+        const staleRes = await (await fetch(mBase + '/admin/api/models/refresh', { method: 'POST', headers: ADMIN })).json();
+        assert.equal(staleRes.stale, true);
+        assert.ok(staleRes.error);
+        assert.ok(staleRes.available.length >= 4);
+        r = await postChat(mBase, { model: 'DeepSeek V4.1 Flash', messages: [{ role: 'user', content: '缓存兜底' }] });
+        assert.equal(r.status, 200);
+        await r.json();
+        delete process.env.FAKE_MODEL_LIST_FAIL;
+
+        // 持久化：关掉重开（共享 stateFile）后勾选设置仍在
+        await mApp.close();
+        const mApp2 = makeApp({}, {}, { stateFile: stFile, sessionsDir: seDir });
+        const mBase2 = await start(mApp2);
+        try {
+          const ADMIN2 = await loginAdmin(mBase2);
+          const ids2 = await (await fetch(mBase2 + '/v1/models', { headers: AUTH })).json();
+          assert.ok(ids2.data.map((m) => m.id).includes('Kimi K3.2 Flash'));
+
+          // all 模式暴露全部模型；static 模式只用配置文件模型且拒绝动态名称
+          await fetch(mBase2 + '/admin/api/models', { method: 'PATCH', headers: { ...ADMIN2, 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'all' }) });
+          const idsAll = await (await fetch(mBase2 + '/v1/models', { headers: AUTH })).json();
+          assert.ok(idsAll.data.map((m) => m.id).includes('豆包 2.2 Turbo'));
+
+          await fetch(mBase2 + '/admin/api/models', { method: 'PATCH', headers: { ...ADMIN2, 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'static' }) });
+          const idsStatic = await (await fetch(mBase2 + '/v1/models', { headers: AUTH })).json();
+          assert.deepEqual(idsStatic.data.map((m) => m.id), ['doubao-cli', 'doubao-cli-high']);
+          const r404 = await postChat(mBase2, { model: 'DeepSeek V4.1 Flash', messages: [{ role: 'user', content: 'static 拒绝' }] });
+          assert.equal(r404.status, 404);
+          assert.equal((await r404.json()).error.code, 'model_not_found');
+        } finally {
+          await mApp2.close();
+        }
+      } finally {
+        delete process.env.FAKE_MODEL_LIST_JSON;
+        delete process.env.FAKE_MODEL_LIST_FAIL;
+        try { await mApp.close(); } catch { /* 已关闭 */ }
+      }
+    });
   } finally {
     await app.close();
   }

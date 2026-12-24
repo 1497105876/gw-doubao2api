@@ -296,7 +296,7 @@ async function startEnv(opts = {}) {
   const cfg = normalizeConfig({
     host: '127.0.0.1',
     port: 0,
-    apiKeys: [],
+    apiKeys: opts.apiKeys || [],
     logLevel: 'silent',
     maxResidentSessions: opts.maxResidentSessions ?? 1,
     stateFile,
@@ -602,6 +602,62 @@ async function main() {
       assert.ok(env.$('loginErr').textContent.length > 0);
       assert.equal(env.$('loginBtn').disabled, false);
       assert.equal(env.$('loginBtn').textContent, '登录');
+    } finally {
+      await env.stop();
+    }
+  });
+
+  await test('模型页：拉取实时模型、勾选不被自动刷新冲掉、保存即生效、切换全量模式', async () => {
+    const KEY = 'dom-model-key-123456';
+    const env = await startEnv({ maxResidentSessions: 0, apiKeys: [KEY] });
+    try {
+      const tok = await env.adminToken();
+      await env.login();
+      env.clickNav('models');
+      await env.sleep(600); // 首次需拉起 fake-doubao model list 子进程
+
+      assert.ok(env.$('tabModels').textContent.includes('Kimi K3.2 Flash'));
+      assert.ok(env.$('tabModels').textContent.includes('DeepSeek V4.1 Flash'));
+
+      const boxes = env.document.querySelectorAll('[data-mcheck]');
+      assert.ok(boxes.length >= 4);
+      for (const cb of boxes) {
+        const n = cb.getAttribute('data-mname');
+        if (n === 'Kimi K3.2 Flash' || n === 'Auto') {
+          cb.checked = true;
+          cb.onchange.call(cb);
+        }
+      }
+      assert.ok(env.$('saveModels').textContent.includes('未保存'));
+
+      // 触发定时自动刷新：未保存的勾选不应被冲掉
+      for (const fn of env.intervalFns) fn();
+      await env.sleep(400);
+      const boxesAfter = env.document.querySelectorAll('[data-mcheck]');
+      const kimiBox = boxesAfter.find((b) => b.getAttribute('data-mname') === 'Kimi K3.2 Flash');
+      const autoBox = boxesAfter.find((b) => b.getAttribute('data-mname') === 'Auto');
+      assert.equal(kimiBox.checked, true);
+      assert.equal(autoBox.checked, true);
+
+      // 保存后立即生效到 /v1/models
+      await env.$('saveModels').onclick();
+      await env.sleep(500);
+      const st = await env.apiDirect('GET', '/admin/api/models', undefined, tok);
+      assert.equal(st.status, 200);
+      assert.deepEqual(st.json.settings.exposed.slice().sort(), ['Auto', 'Kimi K3.2 Flash']);
+      const pub = await (await fetch(env.base + '/v1/models', { headers: { authorization: 'Bearer ' + KEY } })).json();
+      const ids = pub.data.map((m) => m.id);
+      assert.ok(ids.includes('Kimi K3.2 Flash') && ids.includes('Auto'));
+
+      // 切到「全部自动同步」模式：无需手勾也自动暴露所有模型
+      const sel = env.$('modelMode');
+      sel.value = 'all';
+      sel.onchange.call(sel);
+      assert.equal(env.$('modelMode').value, 'all');
+      await env.$('saveModels').onclick();
+      await env.sleep(400);
+      const pub2 = await (await fetch(env.base + '/v1/models', { headers: { authorization: 'Bearer ' + KEY } })).json();
+      assert.ok(pub2.data.map((m) => m.id).includes('豆包 2.2 Turbo'));
     } finally {
       await env.stop();
     }

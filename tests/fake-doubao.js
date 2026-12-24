@@ -61,8 +61,45 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const DEFAULT_MODEL_LIST = [
+  { id: '9', name: 'Auto', is_default: false, efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+  { id: 'seed-2-2-preview', name: '豆包 2.2 Turbo', is_default: false, efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+  { id: 'person-deepseek-v4-1-flash-261017', name: 'DeepSeek V4.1 Flash', is_default: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'high' },
+  { id: 'person-kimi-k3-2-flash', name: 'Kimi K3.2 Flash', is_default: false, efforts: ['low', 'high', 'max'], default_effort: 'high' },
+];
+
 async function main() {
   logInvocation();
+
+  // 只读模型列表子命令：与真实 CLI 一样 JSON 走 stdout，[cli-chat] 日志走 stderr
+  if (argv[0] === 'model' && argv[1] === 'list') {
+    process.stderr.write('[cli-chat] {"level":"info","eventName":"cli_task_started"}\n');
+    const delay = Number(process.env.FAKE_MODEL_LIST_DELAY) || 0;
+    if (delay > 0) await sleep(delay);
+    if (process.env.FAKE_MODEL_LIST_FAIL === '1') {
+      emit({
+        type: 'result',
+        subtype: 'error',
+        is_error: true,
+        result: { type: 'text', content: '模拟 model list 失败' },
+      });
+      process.exitCode = 1;
+      return;
+    }
+    let models = DEFAULT_MODEL_LIST;
+    if (process.env.FAKE_MODEL_LIST_JSON) {
+      try { models = JSON.parse(process.env.FAKE_MODEL_LIST_JSON); } catch { /* 用默认 */ }
+    }
+    emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: { type: 'model_list', models },
+    });
+    process.stderr.write('[cli-chat] {"level":"info","eventName":"cli_task_finished","meta":{"code":"ok"}}\n');
+    return;
+  }
+
   const prompt = await readPrompt();
   process.stderr.write('[cli-chat] {"level":"info","eventName":"fake_cli_started"}\n');
 

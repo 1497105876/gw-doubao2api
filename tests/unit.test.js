@@ -15,6 +15,16 @@ const { AcpPool, AcpSession } = require('../lib/acp');
 const { KeyStore } = require('../lib/keystore');
 const { clip } = require('../lib/store');
 const { Metrics } = require('../lib/metrics');
+const {
+  parseModelListOutput,
+  fetchCliModels,
+  ModelCatalog,
+  normalizeModelSettings,
+  normalizeModelKey,
+  buildPublicModelIds,
+  matchCatalogModel,
+  DEFAULT_MODEL_SETTINGS,
+} = require('../lib/models');
 
 const FAKE_BIN = path.join(__dirname, 'fake-doubao.js');
 const WORKDIR = path.join(__dirname, '.tmp', 'workdir');
@@ -647,6 +657,113 @@ async function main() {
     assert.ok(out.startsWith('a😀'));
     assert.ok(out.endsWith('[已截断]'));
     assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(out));
+  });
+
+  // ------------------------------------------------------------ 动态模型目录
+
+  const sampleModelStdout = [
+    '[cli-chat] {"level":"info","eventName":"cli_task_started"}',
+    JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: {
+        type: 'model_list',
+        models: [
+          { id: '9', name: 'Auto', is_default: false, efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+          { id: 'person-deepseek-v4-1-flash-261017', name: 'DeepSeek V4.1 Flash', is_default: true, efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+          { id: 'person-kimi-k3-2-flash', name: 'Kimi K3.2 Flash', is_default: false, efforts: ['low', 'high'], default_effort: 'high' },
+        ],
+      },
+    }),
+    '[cli-chat] {"level":"info","eventName":"cli_task_finished"}',
+  ].join('\n');
+
+  await test('models: 解析 model list 真实 stdout（容错混入的非 JSON 行）与裸数组', () => {
+    const list = parseModelListOutput(sampleModelStdout);
+    assert.equal(list.length, 3);
+    assert.equal(list[1].id, 'person-deepseek-v4-1-flash-261017');
+    assert.equal(list[1].name, 'DeepSeek V4.1 Flash');
+    assert.equal(list[1].isDefault, true);
+    assert.deepEqual(list[1].efforts, ['low', 'medium', 'high']);
+    const bare = parseModelListOutput(JSON.stringify([{ id: 4, name: 'Doubao 2.1 Turbo' }]));
+    assert.equal(bare[0].id, '4');
+    assert.throws(() => parseModelListOutput('not json at all'), /解析模型列表|无输出/);
+  });
+
+  await test('models: fetchCliModels 通过 fake-doubao 子进程拿到结构化列表，失败能抛出原因', async () => {
+    const list = await fetchCliModels({ bin: FAKE_BIN, cwd: WORKDIR, timeoutMs: 8000 });
+    assert.ok(list.length >= 4);
+    assert.ok(list.some((m) => m.name === 'Kimi K3.2 Flash' && m.id === 'person-kimi-k3-2-flash'));
+
+    process.env.FAKE_MODEL_LIST_FAIL = '1';
+    try {
+      await assert.rejects(() => fetchCliModels({ bin: FAKE_BIN, cwd: WORKDIR, timeoutMs: 8000 }), /model list 失败|模拟 model list 失败/);
+    } finally {
+      delete process.env.FAKE_MODEL_LIST_FAIL;
+    }
+  });
+
+  await test('models: ModelCatalog 缓存 TTL、并发去重、force 刷新、失败回退缓存', async () => {
+    let calls = 0;
+    let failNext = false;
+    const cat = new ModelCatalog({
+      ttlMs: 60000,
+      fetcher: async () => {
+        calls += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        if (failNext) throw new Error('模拟拉取失败');
+        return parseModelListOutput(sampleModelStdout);
+      },
+    });
+    const [a, b] = await Promise.all([cat.list(), cat.list()]);
+    assert.equal(calls, 1);
+    assert.equal(a.models.length, 3);
+    assert.equal(b.models[0].id, '9');
+
+    await cat.list();
+    assert.equal(calls, 1, 'TTL 内应命中缓存');
+
+    failNext = true;
+    const stale = await cat.list({ force: true });
+    assert.equal(calls, 2);
+    assert.equal(stale.stale, true);
+    assert.ok(stale.error.includes('模拟拉取失败'));
+    assert.equal(stale.models.length, 3, '失败后仍返回上次成功的缓存');
+    failNext = false;
+
+    const forced = await cat.list({ force: true });
+    assert.equal(forced.stale, false);
+    assert.equal(calls, 3);
+  });
+
+  await test('models: 设置校验与宽松名称解析（真实 ID / 名称 / 连字符别名 / 歧义拒绝）', () => {
+    assert.equal(normalizeModelSettings({ mode: 'bogus' }), null);
+    assert.equal(normalizeModelSettings({ exposed: ['a', 123] }), null);
+    const ok = normalizeModelSettings({ mode: 'all', exposed: [' Auto ', 'Auto', '', 'Kimi K3.2 Flash'] });
+    assert.deepEqual(ok, { mode: 'all', exposed: ['Auto', 'Kimi K3.2 Flash'] });
+    const loaded = normalizeModelSettings({ mode: 123, exposed: 'bad' }, DEFAULT_MODEL_SETTINGS, { strict: false });
+    assert.deepEqual(loaded, { mode: 'selected', exposed: [] });
+
+    assert.equal(normalizeModelKey('Kimi K3.2 Flash'), normalizeModelKey('kimi-k3.2-flash'));
+
+    const list = parseModelListOutput(sampleModelStdout);
+    assert.equal(matchCatalogModel(list, 'DeepSeek V4.1 Flash').id, 'person-deepseek-v4-1-flash-261017');
+    assert.equal(matchCatalogModel(list, 'person-kimi-k3-2-flash').name, 'Kimi K3.2 Flash');
+    assert.equal(matchCatalogModel(list, 'kimi-k3.2-flash').name, 'Kimi K3.2 Flash');
+    assert.equal(matchCatalogModel(list, 'deepseek-v4.1-flash').name, 'DeepSeek V4.1 Flash');
+    assert.equal(matchCatalogModel(list, '不存在的模型'), null);
+
+    const staticM = [{ id: 'doubao-cli' }];
+    assert.deepEqual(
+      buildPublicModelIds(staticM, { mode: 'selected', exposed: ['Kimi K3.2 Flash'] }, list),
+      ['doubao-cli', 'Kimi K3.2 Flash']
+    );
+    assert.deepEqual(
+      buildPublicModelIds(staticM, { mode: 'all', exposed: [] }, list),
+      ['doubao-cli', 'Auto', 'DeepSeek V4.1 Flash', 'Kimi K3.2 Flash']
+    );
+    assert.deepEqual(buildPublicModelIds(staticM, { mode: 'static', exposed: ['Auto'] }, list), ['doubao-cli']);
   });
 
   console.log(`\nunit: ${passed} passed, ${failed} failed`);
