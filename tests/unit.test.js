@@ -59,7 +59,7 @@ async function main() {
     const cfg = normalizeConfig({});
     assert.deepEqual(cfg.apiKeys, []);
     assert.equal(cfg.maxResidentSessions, 1);
-    assert.equal(cfg.ignoreHistoryPrompt, true);
+    assert.equal(cfg.ignoreHistoryPrompt, undefined);
   });
 
   await test('config: 默认值与默认模型', () => {
@@ -119,20 +119,22 @@ async function main() {
 
   // ------------------------------------------------------------------ prompt
 
-  await test('prompt: 基础 system + user 与无工具说明', () => {
+  await test('prompt: 只拼 messages 原文，不注入任何网关提示词', () => {
     const b = buildPrompt({
       messages: [
         { role: 'system', content: '你是助手' },
         { role: 'user', content: '你好' },
       ],
     });
-    assert.ok(b.prompt.includes('你是助手'));
-    assert.ok(b.prompt.includes('<user>\n你好\n</user>'));
-    assert.ok(b.prompt.includes('没有提供外部工具'));
+    assert.equal(b.prompt, 'system:\n你是助手\n\nuser:\n你好');
+    assert.ok(!b.prompt.includes('纯语言模型'));
+    assert.ok(!b.prompt.includes('严格规则'));
+    assert.ok(!b.prompt.includes('<tool_call>'));
+    assert.ok(!b.prompt.includes('本轮是独立对话'));
     assert.equal(b.toolNames.length, 0);
   });
 
-  await test('prompt: tools 归一化并写入提示词', () => {
+  await test('prompt: tools 只归一化名字，不写进提示词', () => {
     const tools = [
       {
         type: 'function',
@@ -148,11 +150,12 @@ async function main() {
     assert.equal(normalizeTools(tools).length, 2);
     const b = buildPrompt({ messages: [{ role: 'user', content: 'hi' }], tools });
     assert.deepEqual(b.toolNames, ['create_file', 'flat_tool']);
-    assert.ok(b.prompt.includes('"name":"create_file"'));
+    assert.equal(b.prompt, 'user:\nhi');
+    assert.ok(!b.prompt.includes('create_file'));
     assert.ok(!b.prompt.includes('缺名字'));
   });
 
-  await test('prompt: assistant.tool_calls 与 tool 结果序列化', () => {
+  await test('prompt: assistant.tool_calls 与 tool 结果按中性文本保留', () => {
     const b = buildPrompt({
       messages: [
         { role: 'user', content: '创建 a.txt' },
@@ -165,8 +168,11 @@ async function main() {
       ],
       tools: [{ type: 'function', function: { name: 'create_file', parameters: { type: 'object' } } }],
     });
-    assert.ok(b.prompt.includes('<assistant>\n<tool_call>\n{"name":"create_file","arguments":{"path":"a.txt"}}\n</tool_call>\n</assistant>'));
-    assert.ok(b.prompt.includes('<tool_result tool_call_id="call_1" name="create_file">\n已创建\n</tool_result>'));
+    assert.equal(b.prompt, [
+      'user:\n创建 a.txt',
+      'assistant:\ntool_call: {"name":"create_file","arguments":{"path":"a.txt"}}',
+      'tool:\n已创建',
+    ].join('\n\n'));
   });
 
   await test('prompt: 多段 content 压平，图片占位', () => {
@@ -351,7 +357,7 @@ async function main() {
     const cfg = baseConfig();
     const deltas = [];
     const run = runDoubao({
-      prompt: '<user>你好</user>',
+      prompt: 'user:\n你好',
       cliCfg: cfg.cli,
       modelCfg: cfg.models[0],
       onTextDelta: (d) => deltas.push(d),

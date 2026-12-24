@@ -10,7 +10,7 @@
  *   FAKE_THINK     thinking_delta + 文本
  *   FAKE_ERROR     is_error 结果，退出码 1
  *   FAKE_SLOW      延迟 1200ms 再输出
- *   默认           回显最后一条 <user> 的内容
+ *   默认           回显最后一条 user 消息的内容
  *
  * 环境变量 FAKE_DOUBAO_LOG 指定文件时，把每次调用的 argv 追加成 JSON Lines。
  */
@@ -130,11 +130,21 @@ async function main() {
     thinking = '先想一下再回答。';
     full = '想好了，这是回答。';
   } else {
-    const m = prompt.match(/<user>\s*([\s\S]*?)\s*<\/user>/g);
-    const last = m && m.length
-      ? m[m.length - 1].replace(/^<user>\s*/, '').replace(/\s*<\/user>$/, '')
-      : '(空)';
-    full = '回显：' + last.trim();
+    // prompt 为纯文本对话：role:\n内容，取最后一条 user 消息
+    const re = /^(system|developer|user|assistant|tool):\n/gm;
+    const marks = [];
+    let mm;
+    while ((mm = re.exec(prompt))) {
+      marks.push({ role: mm[1], labelStart: mm.index, contentStart: re.lastIndex });
+    }
+    let last = '';
+    for (let i = marks.length - 1; i >= 0; i--) {
+      if (marks[i].role !== 'user') continue;
+      const end = i + 1 < marks.length ? marks[i + 1].labelStart : prompt.length;
+      last = prompt.slice(marks[i].contentStart, end).trim();
+      break;
+    }
+    full = '回显：' + (last || '(空)');
   }
 
   if (thinking) {

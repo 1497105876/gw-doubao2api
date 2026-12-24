@@ -158,7 +158,6 @@ function createApp(config, opts = {}) {
 		defaultEffort: cfg.cli.effort || '',
 		permissionMode: cfg.cli.permissionMode,
 		timeoutMs: cfg.cli.timeoutMs,
-		ignoreHistoryPrompt: cfg.ignoreHistoryPrompt,
 		log,
 		fallback: (o) => runDoubao(o),
 	});

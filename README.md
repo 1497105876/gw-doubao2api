@@ -4,7 +4,7 @@
 
 任何支持 OpenAI Chat Completions 的客户端（dsh、Cherry Studio、LobeChat、OpenAI SDK……）都可以把本服务当成一个普通大模型来调用；实际上所有对话都跑在你服务器（或本机）的 `doubao` CLI 上。
 
-> 定位：**纯模型门面**。本服务只做协议翻译——把客户端发来的 OpenAI `messages` / `tools` / `stream` 翻译成一次 doubao CLI 调用，再把输出还原成 OpenAI 格式返回。
+> 定位：**纯模型门面**。本服务只做协议翻译——把客户端发来的 OpenAI `messages` / `stream` 转成一次 doubao CLI 调用，再把输出还原成 OpenAI 格式返回；**不会追加任何网关自己的提示词**。
 > 它**不保存会话上下文、不替客户端执行工具**；调用元信息落盘在 `data/state.json`，提示词与回复正文按次单独存 `data/sessions/`，仅供管理端排查，API Key 明文不落盘（只存 SHA-256 哈希）。
 
 ---
@@ -12,14 +12,14 @@
 ## 特性
 
 - **OpenAI 兼容**：`GET /v1/models`、`POST /v1/chat/completions`（`stream: true` 走 SSE，非流式返回整包 JSON）
-- **工具调用**：客户端（如 dsh）传来的 `tools` 定义会被注入提示词，模型输出的 `<tool_call>` 块会被转换成标准 `tool_calls`（支持流式 `delta.tool_calls`、一次多个工具、多轮 `tool` 结果回传）
+- **工具调用**：不再往提示词里注入 `tools` 定义或任何自定义提示词；请求的 `messages` 只按原有内容铺开。响应层仍保留 `<tool_call>` 文本块到标准 `tool_calls` 的兼容解析（仅当模型自行输出该格式时生效）
 - **API Key 鉴权**：`Authorization: Bearer <key>` 或 `x-api-key`，可配置多个 key，常量时间比较
 - **资源控制**：
   - 最大并发 + 排队上限（超出返回 `429`）
   - 单次调用超时（`timeoutMs`）
   - 客户端断开 / 超时 / 输出超限都会终止整棵 CLI 进程树
   - 请求体大小、提示词长度上限
-- **隔离**：doubao CLI 固定运行在独立的 `cli.workdir`（`-C`），默认 `--permission-mode ask_always`，提示词明确禁止它调用自己的内置工具
+- **隔离**：doubao CLI 固定运行在独立的 `cli.workdir`（`-C`），默认 `--permission-mode ask_always`，权限请求一律拒绝（`cancelled`）
 - **内置控制台**：浏览器打开 `/admin` 用管理密码登录，总览看成功率、token、首 token 延迟与最近调用，Key 管理管密钥和常驻上限，模型页在线勾选/同步 CLI 模型，调用明细支持模糊筛选与分页大小切换；详情弹窗支持 `Esc` / 点击遮罩 / 右上角 `×` 关闭、`←` `→` 或按钮连续翻看上一条/下一条，回复/提示词/思考分标签查看并一键复制
 - **多 Key 管理**：新建/启停/重置密钥/删除，密钥只存 SHA-256 哈希、明文仅创建或重置时显示一次；每个 Key 可单独设「一直活动」或「空闲 N 分钟释放」会话策略
 - **动态模型目录**：自动通过 `doubao model list` 获取当前账号可用模型，无需在配置文件里手写带版本号的模型 ID；控制台「模型」页可勾选想暴露的模型或一键全量同步（保存的是稳定模型名，CLI 升级后 ID 变了也会自动跟随）
@@ -37,21 +37,17 @@ OpenAI 客户端（dsh / Cherry Studio / 任意 SDK）
    ▼
 doubao-api
    ├─ 鉴权 / 校验 / 并发队列
-   ├─ messages + tools → 桥接提示词
+   ├─ messages → 纯文本对话（只含角色标签与内容，不追加任何提示词）
    ├─ spawn: doubao -C <workdir> --output-format stream-json --permission-mode ask_always -p -
-   │        （提示词经 stdin 传入，不经过 shell）
-   └─ stream-json 事件 → 文本 / reasoning / <tool_call> → OpenAI JSON 或 SSE
+   │        （对话文本经 stdin 传入，不经过 shell）
+   └─ stream-json 事件 → 文本 / reasoning → OpenAI JSON 或 SSE
 ```
 
-### 为什么要"桥接提示词"？
+### 提示词处理
 
-`doubao` CLI 本身是**自带工具的 Agent**（能读文件、写文件、执行命令），而 dsh 这类客户端希望模型只输出"文本或 `tool_calls`"，真正的动手由**客户端自己**执行。于是本服务做了三件事：
+网关**不向提示词里添加任何自己的内容**：没有角色设定、没有「禁止调用内置工具」之类的限制、没有 `<tools>` 段、没有「独立对话」前缀，也没有结尾指令。`messages` 只会被整理成最简单的纯文本对话（`角色:\n内容`），原样交给 doubao CLI。
 
-1. 在提示词里告诉 CLI：「你现在是外部 Agent 框架调用的纯语言模型后端，**禁止调用你自己的任何内置工具**」；
-2. 把客户端传来的 `tools`（JSON Schema）放进 `<tools>` 段，让模型按 schema 产出参数；
-3. 解析模型输出的 `<tool_call>{"name":"...","arguments":{...}}</tool_call>` 文本块，还原成 OpenAI 的 `tool_calls`。
-
-这样 dsh 收到 `tool_calls` 后，是在 **dsh 运行的那台机器上**执行（例如创建文件），而不是在服务器上执行；CLI 的 workdir 全程保持干净。
+因此模型的行为完全取决于 doubao CLI 自带的人格/系统提示与客户端自己发来的 `messages`；`tools` 定义不会再出现在提示词里（仅在响应解析层保留 `<tool_call>` 的兼容解析）。CLI 仍是那个自带工具的 Agent，如果它尝试调用内置工具，由权限层（`ask_always`，ACP 下权限请求回 `cancelled`）和 systemd 的 `ReadWritePaths` 兜底。
 
 ## v2 控制台与 Key 管理
 
@@ -70,7 +66,7 @@ doubao-api
 | `data/state.json` | Key 哈希与统计、调用明细 | 最近 5000 条调用，原子写 + 节流 |
 | `data/sessions/<keyId>/<callId>.jsonl` | 每次调用的提示词、回复正文、思考内容 | 每 Key 最近 50 个会话，单条正文截断 32KB |
 
-**账号级上下文限制（重要）**：doubao CLI 2.41.1 的上下文属于登录账号级（共享 service 从云端拉最近会话链），不随 `session_id`、工作目录或进程隔离。本服务通过 ACP 常驻 + 每次 `session/new` + 全量 `messages` + 注入「仅依据本次对话」提示词来尽量减少干扰，但**不能保证账号历史完全不渗透**。建议一个 Key 只在一个固定地方使用，不同用途拆成不同 Key；需要严格无状态隔离则应为每个 Key 配独立 doubao 账号。
+**账号级上下文限制（重要）**：doubao CLI 2.41.1 的上下文属于登录账号级（共享 service 从云端拉最近会话链），不随 `session_id`、工作目录或进程隔离。本服务通过 ACP 常驻 + 每次 `session/new` + 全量 `messages` 来尽量减少干扰（已不再注入「仅依据本次对话」提示词），但**不能保证账号历史完全不渗透**。建议一个 Key 只在一个固定地方使用，不同用途拆成不同 Key；需要严格无状态隔离则应为每个 Key 配独立 doubao 账号。
 
 ## 环境要求
 
@@ -147,7 +143,6 @@ curl http://127.0.0.1:8790/v1/models \
 | `DOUBAO_CLI_TIMEOUT_MS` / `DOUBAO_CLI_MAX_CONCURRENT` / `DOUBAO_CLI_MAX_QUEUE` / `DOUBAO_CLI_MAX_OUTPUT_BYTES` | `cli.*` |
 | `DOUBAO_ADMIN_PASSWORD` | 控制台管理密码（未设置则管理 API 不可用） |
 | `DOUBAO_MAX_RESIDENT_SESSIONS` | 全局常驻 ACP 进程上限，默认 `1`（作为初始值；控制台「全局设置」改过的值存在 state.json 里且优先级更高） |
-| `DOUBAO_IGNORE_HISTORY_PROMPT` | 是否注入「仅依据本次对话」提示词，默认 `true` |
 | `DOUBAO_STATE_FILE` / `DOUBAO_SESSIONS_DIR` | Key 与调用明细 / 会话正文落盘路径 |
 | `DOUBAO_MAX_CALL_RECORDS` | 调用明细保留条数，默认 `5000` |
 
@@ -212,7 +207,7 @@ x-api-key: <apiKey>
 |---|---|
 | `model` | 必填（不传则用 `models[0]`）。可填配置的 `models[].id`；非 `static` 模式下也可填 CLI 模型的**稳定名称**（如 `Kimi K3.2 Flash`）、**当前真实 ID**，或**唯一的小写连字符别名**（如 `kimi-k3.2-flash`）。没勾进 `/v1/models` 列表的模型，只要直接填它的名称/ID 也能调用；无法识别时报 `404 model_not_found` |
 | `messages` | 必填，非空数组。支持 `system` / `developer` / `user` / `assistant`（含 `tool_calls`）/ `tool`（含 `tool_call_id`） |
-| `tools` | 可选，OpenAI `function` 工具定义数组（最多 256 个）。带上后模型可返回 `tool_calls` |
+| `tools` | 可选，OpenAI `function` 工具定义数组（最多 256 个）。定义不再写入提示词；若模型自行输出 `<tool_call>` 文本块，网关仍会解析成标准 `tool_calls` |
 | `stream` | 可选，`true` 时以 SSE 返回 `chat.completion.chunk`，最后 `data: [DONE]` |
 | `stream_options.include_usage` | 可选，`true` 时流式结束前额外发一个 `choices: []` 的 usage chunk |
 
@@ -260,7 +255,9 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 }
 ```
 
-#### 示例：工具调用
+#### 示例：工具调用（兼容解析）
+
+> 注意：当前版本不会把 `tools` 定义或格式约束写进提示词，模型通常不会主动输出 `<tool_call>`；下面只演示响应解析层仍然支持的格式。
 
 ```bash
 curl http://127.0.0.1:8790/v1/chat/completions \
@@ -435,6 +432,8 @@ dsh 的 `openai-completions` 提供商配置（`cordis.patch.yml`）可以直接
 
 之后在 dsh 里说「帮我在当前目录创建 hello.txt」：dsh 会把它的 23 个工具定义发给本服务 → 本服务让 doubao CLI 输出 `<tool_call>` → 转成 `tool_calls` 返回 → **dsh 在自己的机器上执行，文件就创建在 dsh 的当前目录**。
 
+> 说明：以上流程与下面的真机验证依赖“桥接提示词”。v2.6.0 起已把所有自定义提示词移除，`tools` 不再注入提示词，dsh 的工具调用能力不再保证可用；以下记录仅作历史参考。
+
 > 真机验证记录（Windows + Node 22 + doubao CLI 2.41.1）：用 dsh `headless` + `--patch` 实测，dsh 成功在本地创建 `dsh-test.txt`（内容 `hello from dsh`）；期间本服务的 CLI workdir 保持为空，说明内置工具没有被调用。
 
 ## 部署到服务器（完整清单）
@@ -546,13 +545,13 @@ curl -s -X POST https://api.example.com/v1/chat/completions \
 - API Key 只存在配置里，日志不记录；比较用 SHA-256 + `timingSafeEqual`；
 - 提示词与模型输出不写任何文件，仅存在于内存与 CLI 的 stdin/stdout；
 - 调用明细记录时间、客户端 IP、首 token 延迟、总用时、token、错误码等元信息；提示词与回复正文单独存 `data/sessions/`，不混在明细里；控制台接口需管理密码换取令牌，页面带 CSP（禁外链、禁 iframe 嵌入）、`no-store`；
-- CLI 固定以 `-C <cli.workdir>` 运行且默认 `--permission-mode ask_always`，提示词里明确禁止它使用自带工具；
+- CLI 固定以 `-C <cli.workdir>` 运行且默认 `--permission-mode ask_always`（权限请求会被拒绝）；提示词不再限制 CLI 使用内置工具，隔离依靠权限层与 systemd `ReadWritePaths` 兜底；
 - 项目代码不含任何个人路径、账号、密钥或真实模型 ID，可直接公开；
 - 风险提示：拿到 API Key 的人可以消耗你 CLI 登录账号的额度，也能看到看板统计；若公网部署请做好 HTTPS 与访问控制（看板可在 Nginx 层加 IP 白名单）。
 
 ## 限制与边界
 
-- **工具调用是提示词级转换**，不是原生 function calling：依赖模型遵循 `<tool_call>` 格式。大部分情况下可用，但极端长对话下模型可能不遵守格式（此时会退化成普通文本返回）。
+- **不注入任何自定义提示词**：网关只把 `messages` 拼成纯文本（角色标签 + 内容），不写 `tools`、不加限制性指令，也不追加「独立对话」前缀。工具调用兼容解析仍在，但模型不保证输出 `<tool_call>`，正常不会再产生 `tool_calls`。
 - **只支持文本**：`image_url` 等非文本内容会被替换成占位符 `[图片已省略]`。
 - **无状态**：不保存会话；上下文完全由客户端每次发来的 `messages` 决定（dsh 等 Agent 默认每次带全量历史）。
 - **usage 是估算值**：doubao CLI 的 `stream-json` 结果不返回 token 用量，本服务按「CJK 字 ≈ 1 token，其他 4 字符 ≈ 1 token」粗估，仅供展示。
@@ -595,7 +594,7 @@ doubao-api-linux/
 │   ├── acp.js              # ACP v1 常驻进程池、空闲释放、模型/effort 热切
 │   ├── limits.js           # 并发限流（FIFO 队列）
 │   ├── cli.js              # 一次性 -p - 模式：参数组装、stream-json 解析、进程树终止
-│   ├── prompt.js           # OpenAI messages/tools → 桥接提示词
+│   ├── prompt.js           # OpenAI messages → 纯文本对话（不注入任何提示词）
 │   ├── toolcalls.js        # <tool_call> 解析、流式过滤状态机
 │   ├── usage.js            # token 用量粗估
 │   ├── metrics.js          # 内存态汇总指标（计数、耗时百分位、最近请求环形缓冲）
