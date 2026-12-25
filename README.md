@@ -52,7 +52,7 @@ doubao-api
 
 ## v2 控制台与 Key 管理
 
-控制台路径默认 `/admin`，用**管理密码**登录（环境变量 `DOUBAO_ADMIN_PASSWORD`，与调用用的 API Key 分开）。登录后在浏览器 `sessionStorage` 保存临时管理令牌，重启服务失效。
+控制台路径默认 `/admin`，用**管理密码**登录（环境变量 `DOUBAO_ADMIN_PASSWORD`，与调用用的 API Key 分开）。登录后在浏览器 `sessionStorage` 保存临时管理令牌：闲置 2 小时或自登录起满 24 小时自动失效，服务重启也会失效；同一 IP 15 分钟内连续输错 5 次密码会被锁定 15 分钟（返回 429）。
 
 三个视角：
 
@@ -547,7 +547,7 @@ curl -s -X POST https://api.example.com/v1/chat/completions \
 - `config.json`、`.env`、`data/`、`logs/` 已在 `.gitignore` 中，**不要提交**；
 - API Key 只存在配置里，日志不记录；比较用 SHA-256 + `timingSafeEqual`；
 - 提示词与模型输出不写任何文件，仅存在于内存与 CLI 的 stdin/stdout；
-- 调用明细记录时间、客户端 IP、首 token 延迟、总用时、token、错误码等元信息；提示词与回复正文单独存 `data/sessions/`，不混在明细里；控制台接口需管理密码换取令牌，页面带 CSP（禁外链、禁 iframe 嵌入）、`no-store`；
+- 调用明细记录时间、客户端 IP、首 token 延迟、总用时、token、错误码等元信息；提示词与回复正文单独存 `data/sessions/`，不混在明细里；控制台接口需管理密码换取令牌（令牌闲置 2 小时 / 自登录起 24 小时过期，最多保留 64 个；登录失败按 IP 限速并记录警告日志，不记密码），页面带 CSP（禁外链、禁 iframe 嵌入）、`no-store`；客户端 IP 仅在直连来自本机反代时采信 `X-Forwarded-For` 最右项，否则使用 socket 地址；
 - CLI 固定以 `-C <cli.workdir>` 运行且默认 `--permission-mode ask_always`（权限请求会被拒绝）；提示词不再限制 CLI 使用内置工具，隔离依靠权限层与 systemd `ReadWritePaths` 兜底；
 - 项目代码不含任何个人路径、账号、密钥或真实模型 ID，可直接公开；
 - 风险提示：拿到 API Key 的人可以消耗你 CLI 登录账号的额度，也能看到看板统计；若公网部署请做好 HTTPS 与访问控制（看板可在 Nginx 层加 IP 白名单）。

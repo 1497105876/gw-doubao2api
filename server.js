@@ -16,6 +16,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 
 const { loadConfig, normalizePoolSettings, POOL_SETTINGS_DEFAULTS } = require('./lib/config');
@@ -118,11 +119,41 @@ function readJsonBody(req, maxBytes) {
 	});
 }
 
+const ADMIN_AUTH_DEFAULTS = {
+	tokenIdleMs: 2 * 60 * 60 * 1000, // 管理令牌闲置过期：2 小时
+	tokenMaxMs: 24 * 60 * 60 * 1000, // 管理令牌自登录起最长有效期：24 小时
+	maxTokens: 64, // 内存中同时保留的管理令牌上限（超出淘汰最久未使用）
+	loginMaxFailures: 5, // 同一 IP 在窗口内允许的连续失败次数
+	loginWindowMs: 15 * 60 * 1000, // 失败计数窗口：15 分钟
+	loginLockMs: 15 * 60 * 1000, // 达到失败次数后的锁定时间：15 分钟
+	maxLoginEntries: 1000, // 登录失败记录表上限（防内存无限增长）
+	sweepIntervalMs: 10 * 60 * 1000, // 过期数据清理周期
+};
+
+function isLoopbackAddress(addr) {
+	const a = String(addr || '').replace(/^::ffff:/, '');
+	return a === '127.0.0.1' || a === '::1';
+}
+
+/**
+ * 客户端 IP：
+ * 仅当直连对端是本机回环地址（同机反代 Caddy / Nginx）时才采信 X-Forwarded-For，
+ * 并取最右一项（由最近一级反代追加，客户端伪造的前缀会被忽略）；
+ * 其他情况只用 socket 地址，避免通过请求头伪造 IP 欺骗审计日志与登录限速。
+ */
 function clientIp(req) {
+	const raw = String((req && req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+	if (!isLoopbackAddress(raw)) return raw.slice(0, 64);
 	const h = req && req.headers ? req.headers : {};
 	const xff = h['x-forwarded-for'];
-	if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim().slice(0, 64);
-	return String((req && req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '').slice(0, 64);
+	if (typeof xff === 'string' && xff.trim()) {
+		const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+		for (let i = parts.length - 1; i >= 0; i--) {
+			const candidate = parts[i].replace(/^::ffff:/, '');
+			if (net.isIP(candidate)) return candidate.slice(0, 64);
+		}
+	}
+	return raw.slice(0, 64);
 }
 
 function constantEqual(a, b) {
@@ -191,7 +222,37 @@ function createApp(config, opts = {}) {
 	syncLimiterCapacity();
 	if (typeof acpPool.start === 'function') acpPool.start();
 
-	const adminTokens = new Set();
+	const adminAuth = Object.assign({}, ADMIN_AUTH_DEFAULTS);
+	for (const [key, value] of Object.entries((opts && opts.adminAuth) || {})) {
+		if (value !== undefined && value !== null) adminAuth[key] = value;
+	}
+
+	// 管理令牌：token -> { createdAt, lastSeenAt }，闲置 / 绝对过期 + 数量上限
+	const adminTokens = new Map();
+	// 管理登录失败记录：可信客户端 IP -> { count, windowStartAt, lockedUntil }
+	const adminLoginFailures = new Map();
+
+	function sweepAdminTokens(now) {
+		for (const [token, rec] of adminTokens) {
+			if (adminTokenExpired(rec, now)) adminTokens.delete(token);
+		}
+	}
+
+	function sweepAdminLoginFailures(now) {
+		for (const [ip, rec] of adminLoginFailures) {
+			const lockOver = !rec.lockedUntil || rec.lockedUntil <= now;
+			const windowOver = now - rec.windowStartAt >= adminAuth.loginWindowMs;
+			if (lockOver && windowOver) adminLoginFailures.delete(ip);
+		}
+	}
+
+	const adminSweepTimer = setInterval(() => {
+		const now = Date.now();
+		sweepAdminTokens(now);
+		sweepAdminLoginFailures(now);
+	}, Math.max(1000, Number(adminAuth.sweepIntervalMs) || ADMIN_AUTH_DEFAULTS.sweepIntervalMs));
+	if (adminSweepTimer.unref) adminSweepTimer.unref();
+
 	const modelCatalog = opts.modelCatalog || new ModelCatalog({
 		fetcher: opts.modelFetcher || (() => fetchCliModels({
 			bin: cfg.cli.bin,
@@ -280,10 +341,83 @@ function createApp(config, opts = {}) {
 		return null;
 	}
 
+	function adminTokenExpired(rec, now) {
+		return now - rec.lastSeenAt >= adminAuth.tokenIdleMs || now - rec.createdAt >= adminAuth.tokenMaxMs;
+	}
+
+	function issueAdminToken() {
+		const now = Date.now();
+		sweepAdminTokens(now);
+		while (adminTokens.size >= adminAuth.maxTokens) {
+			let oldestToken = null;
+			let oldestSeen = Infinity;
+			for (const [token, rec] of adminTokens) {
+				if (rec.lastSeenAt < oldestSeen) {
+					oldestSeen = rec.lastSeenAt;
+					oldestToken = token;
+				}
+			}
+			if (!oldestToken) break;
+			adminTokens.delete(oldestToken);
+		}
+		const token = crypto.randomBytes(24).toString('hex');
+		adminTokens.set(token, { createdAt: now, lastSeenAt: now });
+		return token;
+	}
+
 	function adminAuthorized(req) {
 		if (!cfg.adminPassword) return false;
 		const token = req.headers['x-admin-token'];
-		return typeof token === 'string' && token.length >= 16 && adminTokens.has(token);
+		if (typeof token !== 'string' || token.length < 16) return false;
+		const rec = adminTokens.get(token);
+		if (!rec) return false;
+		const now = Date.now();
+		if (adminTokenExpired(rec, now)) {
+			adminTokens.delete(token);
+			return false;
+		}
+		rec.lastSeenAt = now; // 滑动续期，仍受 tokenMaxMs 绝对上限约束
+		return true;
+	}
+
+	/** 该 IP 当前还需锁定的毫秒数；顺带清理已过期的锁定 / 统计窗口 */
+	function adminLoginLockRemaining(ip, now) {
+		const rec = adminLoginFailures.get(ip);
+		if (!rec) return 0;
+		if (rec.lockedUntil) {
+			if (rec.lockedUntil > now) return rec.lockedUntil - now;
+			adminLoginFailures.delete(ip);
+			return 0;
+		}
+		if (now - rec.windowStartAt >= adminAuth.loginWindowMs) adminLoginFailures.delete(ip);
+		return 0;
+	}
+
+	function recordAdminLoginFailure(ip, now) {
+		let rec = adminLoginFailures.get(ip);
+		if (!rec || now - rec.windowStartAt >= adminAuth.loginWindowMs) {
+			rec = { count: 0, windowStartAt: now, lockedUntil: 0 };
+		}
+		rec.count += 1;
+		if (rec.count >= adminAuth.loginMaxFailures) rec.lockedUntil = now + adminAuth.loginLockMs;
+		if (!adminLoginFailures.has(ip) && adminLoginFailures.size >= adminAuth.maxLoginEntries) {
+			sweepAdminLoginFailures(now);
+			if (adminLoginFailures.size >= adminAuth.maxLoginEntries) {
+				const oldest = adminLoginFailures.keys().next().value;
+				if (oldest !== undefined) adminLoginFailures.delete(oldest);
+			}
+		}
+		adminLoginFailures.set(ip, rec);
+		return rec;
+	}
+
+	function sendAdminLoginLocked(res, waitMs) {
+		const seconds = Math.max(1, Math.ceil(waitMs / 1000));
+		const waitText = waitMs >= 60000
+			? `${Math.max(1, Math.ceil(waitMs / 60000))} 分钟`
+			: `${seconds} 秒`;
+		res.setHeader('Retry-After', String(seconds));
+		return sendError(res, 429, 'admin_login_rate_limited', `登录失败次数过多，请 ${waitText}后再试`, 'rate_limit_error');
 	}
 
 	function requireAdmin(req, res) {
@@ -632,6 +766,12 @@ function createApp(config, opts = {}) {
 
 		if (rest === '/login' && req.method === 'POST') {
 			if (!cfg.adminPassword) return sendError(res, 403, 'admin_disabled', '未配置管理密码', 'invalid_request_error');
+			const ip = clientIp(req);
+			const lockedMs = adminLoginLockRemaining(ip, Date.now());
+			if (lockedMs > 0) {
+				req.resume(); // 丢弃请求体，避免连接悬挂
+				return sendAdminLoginLocked(res, lockedMs);
+			}
 			let body;
 			try {
 				body = await readJsonBody(req, 16384);
@@ -639,10 +779,13 @@ function createApp(config, opts = {}) {
 				return sendError(res, e.httpStatus || 400, e.code || 'invalid_json', e.message);
 			}
 			if (!constantEqual(body && body.password, cfg.adminPassword)) {
+				const rec = recordAdminLoginFailure(ip, Date.now());
+				log.warn('admin_login_failed', { ip, failures: rec.count, locked: !!rec.lockedUntil });
+				if (rec.lockedUntil) return sendAdminLoginLocked(res, adminAuth.loginLockMs);
 				return sendError(res, 401, 'invalid_admin_password', '管理密码错误');
 			}
-			const token = crypto.randomBytes(24).toString('hex');
-			adminTokens.add(token);
+			adminLoginFailures.delete(ip);
+			const token = issueAdminToken();
 			return sendJson(res, 200, { token });
 		}
 
@@ -906,6 +1049,7 @@ function createApp(config, opts = {}) {
 
 	function close() {
 		let firstErr = null;
+		try { clearInterval(adminSweepTimer); } catch { /* ignore */ }
 		try { acpPool.close(); } catch (e) { firstErr = firstErr || e; }
 		try { keyStore.close(); } catch (e) { firstErr = firstErr || e; }
 		try { killAll(); } catch (e) { firstErr = firstErr || e; }
@@ -946,6 +1090,9 @@ if (require.main === module) {
 			idleTimeoutMinutes: app.acpPool.idleTimeoutMinutes,
 		});
 		process.stdout.write(`gw-doubao2api ${VERSION} listening on http://${cfg.host}:${cfg.port}\n`);
+		if (cfg.adminPassword && cfg.adminPassword.length < 12) {
+			log.warn('weak_admin_password', { length: cfg.adminPassword.length, message: '管理密码不足 12 位，建议改用随机长密码' });
+		}
 		if (cfg.dashboard.enabled) process.stdout.write(`dashboard: http://${cfg.host}:${cfg.port}${cfg.dashboard.path}\n`);
 		if (app.keyStore.list().length === 0) log.warn('no_api_keys', { message: '当前没有 API Key，请登录控制台创建' });
 	});
@@ -963,4 +1110,4 @@ if (require.main === module) {
 	process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-module.exports = { createApp, readJsonBody };
+module.exports = { createApp, readJsonBody, clientIp };

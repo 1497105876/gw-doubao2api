@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const { normalizeConfig } = require('../lib/config');
 const { createLogger } = require('../lib/logger');
-const { createApp } = require('../server');
+const { createApp, clientIp } = require('../server');
 
 const FAKE_BIN = path.join(__dirname, 'fake-doubao.js');
 const TMP_DIR = path.join(__dirname, '.tmp');
@@ -32,7 +32,7 @@ async function test(name, fn) {
   }
 }
 
-function makeApp(cliOverrides = {}, limitsOverrides = {}, extra = {}) {
+function makeApp(cliOverrides = {}, limitsOverrides = {}, extra = {}, appOpts = {}) {
   const cfg = normalizeConfig({
     host: '127.0.0.1',
     port: 0,
@@ -59,7 +59,7 @@ function makeApp(cliOverrides = {}, limitsOverrides = {}, extra = {}) {
       { id: 'doubao-cli-high', effort: 'high' },
     ],
   });
-  const app = createApp(cfg, { log: createLogger('silent') });
+  const app = createApp(cfg, { log: createLogger('silent'), ...appOpts });
   return app;
 }
 
@@ -78,6 +78,14 @@ async function loginAdmin(base, password = ADMIN_PASSWORD, dashPath = '/admin') 
   if (res.status !== 200) return { 'x-admin-token': 'invalid' };
   const j = await res.json();
   return { 'x-admin-token': j.token };
+}
+
+function rawLogin(base, password = ADMIN_PASSWORD, dashPath = '/admin') {
+  return fetch(base + dashPath + '/api/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
 }
 
 async function postChat(base, body, headers = AUTH) {
@@ -508,6 +516,128 @@ async function main() {
       const r2 = await fetch(base + '/admin/api/stats', { method: 'POST', headers: ADMIN, body: '{}' });
       assert.equal(r2.status, 405);
       assert.equal((await r2.json()).error.code, 'method_not_allowed');
+    });
+
+    await test('clientIp：仅本机反代信任 XFF 最右项，非回环连接忽略 XFF', async () => {
+      // 非回环直连：忽略可伪造的 X-Forwarded-For
+      assert.equal(clientIp({ socket: { remoteAddress: '203.0.113.7' }, headers: { 'x-forwarded-for': '1.2.3.4' } }), '203.0.113.7');
+      assert.equal(clientIp({ socket: { remoteAddress: '::ffff:203.0.113.7' }, headers: { 'x-forwarded-for': '1.2.3.4' } }), '203.0.113.7');
+      // 回环反代：取最右一项，忽略客户端伪造的前缀；非法值回退 socket 地址
+      assert.equal(clientIp({ socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.9' } }), '198.51.100.9');
+      assert.equal(clientIp({ socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { 'x-forwarded-for': ' 198.51.100.10 ' } }), '198.51.100.10');
+      assert.equal(clientIp({ socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-for': 'not-an-ip' } }), '127.0.0.1');
+      assert.equal(clientIp({ socket: { remoteAddress: '::1' }, headers: {} }), '::1');
+      assert.equal(clientIp({ socket: { remoteAddress: '127.0.0.1' }, headers: {} }), '127.0.0.1');
+
+      // 端到端：测试服务监听在回环（等同同机反代），调用记录应取最右一项
+      const res = await postChat(base, {
+        model: 'doubao-cli',
+        messages: [{ role: 'user', content: 'XFF 记录测试' }],
+      }, Object.assign({}, AUTH, { 'x-forwarded-for': '1.2.3.4, 198.51.100.23' }));
+      assert.equal(res.status, 200);
+      await res.json();
+      const calls = await (await fetch(base + '/admin/api/calls?limit=1', { headers: ADMIN })).json();
+      assert.equal(calls.items[0].ip, '198.51.100.23');
+    });
+
+    await test('管理令牌：闲置过期与绝对过期', async () => {
+      const stFile = path.join(TMP_DIR, 'tok-state.json');
+      const seDir = path.join(TMP_DIR, 'tok-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const tokApp = makeApp({}, {}, { stateFile: stFile, sessionsDir: seDir }, {
+        adminAuth: { tokenIdleMs: 200, tokenMaxMs: 1500, maxTokens: 8, sweepIntervalMs: 60000 },
+      });
+      const tokBase = await start(tokApp);
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const stats = (token) => fetch(tokBase + '/admin/api/stats', { headers: { 'x-admin-token': token } });
+      try {
+        // 闲置过期：超过 tokenIdleMs 未访问即失效
+        const t1 = (await (await rawLogin(tokBase)).json()).token;
+        assert.equal((await stats(t1)).status, 200);
+        await sleep(280);
+        assert.equal((await stats(t1)).status, 401);
+
+        // 滑动续期：每 80ms 访问一次（< idle 200ms），连续 5 次仍有效
+        const t2 = (await (await rawLogin(tokBase)).json()).token;
+        const t2Start = Date.now();
+        for (let i = 0; i < 5; i++) {
+          await sleep(80);
+          assert.equal((await stats(t2)).status, 200);
+        }
+        // 超过绝对有效期 tokenMaxMs 后，即使一直活跃也失效
+        const rest = 1500 - (Date.now() - t2Start) + 120;
+        if (rest > 0) await sleep(rest);
+        assert.equal((await stats(t2)).status, 401);
+      } finally {
+        await tokApp.close();
+      }
+    });
+
+    await test('管理令牌：数量上限淘汰最久未使用', async () => {
+      const stFile = path.join(TMP_DIR, 'tok-max-state.json');
+      const seDir = path.join(TMP_DIR, 'tok-max-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const tokApp = makeApp({}, {}, { stateFile: stFile, sessionsDir: seDir }, {
+        adminAuth: { tokenIdleMs: 5000, tokenMaxMs: 20000, maxTokens: 2, sweepIntervalMs: 60000 },
+      });
+      const tokBase = await start(tokApp);
+      const stats = (token) => fetch(tokBase + '/admin/api/stats', { headers: { 'x-admin-token': token } });
+      try {
+        const a = (await (await rawLogin(tokBase)).json()).token;
+        const b = (await (await rawLogin(tokBase)).json()).token;
+        assert.equal((await stats(a)).status, 200); // 刷新 a，使 b 成为最久未使用
+        const c = (await (await rawLogin(tokBase)).json()).token;
+        assert.equal((await stats(a)).status, 200);
+        assert.equal((await stats(b)).status, 401);
+        assert.equal((await stats(c)).status, 200);
+      } finally {
+        await tokApp.close();
+      }
+    });
+
+    await test('管理登录限速：连续失败锁定、429 + Retry-After、按 IP 隔离、成功清零', async () => {
+      const stFile = path.join(TMP_DIR, 'lock-state.json');
+      const seDir = path.join(TMP_DIR, 'lock-sessions');
+      fs.rmSync(stFile, { force: true });
+      fs.rmSync(seDir, { recursive: true, force: true });
+      const lockApp = makeApp({}, {}, { stateFile: stFile, sessionsDir: seDir }, {
+        adminAuth: { loginMaxFailures: 3, loginWindowMs: 1000, loginLockMs: 300, sweepIntervalMs: 60000 },
+      });
+      const lockBase = await start(lockApp);
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const loginFrom = (password, xff) => fetch(lockBase + '/admin/api/login', {
+        method: 'POST',
+        headers: Object.assign({ 'content-type': 'application/json' }, xff ? { 'x-forwarded-for': xff } : {}),
+        body: JSON.stringify({ password }),
+      });
+      try {
+        assert.equal((await loginFrom('bad-1')).status, 401);
+        assert.equal((await loginFrom('bad-2')).status, 401);
+        const third = await loginFrom('bad-3');
+        assert.equal(third.status, 429);
+        assert.equal((await third.json()).error.code, 'admin_login_rate_limited');
+        assert.ok(Number(third.headers.get('retry-after')) >= 1, '应带 Retry-After 头');
+
+        // 锁定期间即使密码正确也拒绝
+        const lockedCorrect = await loginFrom(ADMIN_PASSWORD);
+        assert.equal(lockedCorrect.status, 429);
+
+        // 其他 IP 不受影响（测试服务在回环上，XFF 最右项即限速 key）
+        assert.equal((await loginFrom(ADMIN_PASSWORD, '203.0.113.50')).status, 200);
+
+        // 锁定到期后恢复
+        await sleep(380);
+        assert.equal((await loginFrom(ADMIN_PASSWORD)).status, 200);
+
+        // 成功登录后失败计数清零：再错 2 次仍只是 401，第 3 次才锁定
+        assert.equal((await loginFrom('bad-4')).status, 401);
+        assert.equal((await loginFrom('bad-5')).status, 401);
+        assert.equal((await loginFrom(ADMIN_PASSWORD)).status, 200);
+      } finally {
+        await lockApp.close();
+      }
     });
 
     await test('看板统计：成功请求入账、结构完整、不含提示词与 Key', async () => {

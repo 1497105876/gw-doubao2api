@@ -1,6 +1,6 @@
 {
   "name": "doubao-api",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
   "description": "把 doubao CLI 封装为 OpenAI 兼容 API 的网关：全局热进程池（ACP 待命空进程）、多 Key 管理、两层视角控制台、流式对话、工具调用与详细用量记录",
   "main": "server.js",
